@@ -14,6 +14,7 @@ import { assetAccess, assetWorkspace } from './asset-access.js'
 import { closeExportBrowser, exportHtml, exportPdf, exportPng, exportPptx, renderState } from './export.js'
 import { sectionHtml } from './html.js'
 import { makeDemo } from './seed.js'
+import { copyWeChat, draftWeChat, WeChatError } from './wechat.js'
 import { createShare, safeShareAsset, sharePath } from './share.js'
 import {
   assetsPath, checkAssetQuota, createProject, currentWorkspace, defaultWorkspace, deleteProject, getConfig,
@@ -46,6 +47,7 @@ if (publicMode) {
   app.all([
     '/api/projects/:id/ai/*action',
     '/api/projects/:id/export/*format',
+    '/api/projects/:id/wechat/*action',
     '/api/projects/:id/share',
     '/api/projects/:id/documents/extract',
   ], (req, res, next) => {
@@ -173,6 +175,33 @@ app.post('/api/projects/:id/export/pptx', (req, res) => {
   const mode = body.mode === undefined ? 'sliced' : body.mode
   if (mode !== 'sliced' && mode !== 'seamless') return bad('PPTX 分页模式无效')
   return exportPptx(res, renderPort(), state, mode, exportLines(body, state.project))
+})
+function wechatOptions(body: Record<string, unknown>, project: ProjectState['project'], mode: unknown) {
+  if (mode !== 'rich-html' && mode !== 'image-slices') return bad('公众号正文模式无效')
+  const scale = body.scale === undefined ? 2 : body.scale
+  if (scale !== 2 && scale !== 3) return bad('分图倍率必须为 2× 或 3×')
+  return { mode, scale, lines: exportLines(body, project) } as const
+}
+
+app.post('/api/projects/:id/wechat/copy-html', (req, res) => {
+  const state = readProject(req.params.id)
+  const body = object(req.body ?? {})
+  return copyWeChat(res, renderPort(), state, wechatOptions(body, state.project,
+    body.mode === undefined ? 'rich-html' : body.mode))
+})
+app.post('/api/projects/:id/wechat/draft', (req, res) => {
+  const appId = req.get('X-WeChat-AppId')?.trim()
+  const appSecret = req.get('X-WeChat-AppSecret')?.trim()
+  if (!appId || !appSecret) return bad('请填写微信公众号 AppID 和 AppSecret')
+  const state = readProject(req.params.id)
+  const body = object(req.body)
+  const options = wechatOptions(body, state.project, body.contentMode)
+  return draftWeChat(res, renderPort(), state, options, { appId, appSecret }, {
+    title: body.title === undefined ? state.project.title : title(body.title),
+    author: body.author === undefined ? '' : string(body.author, '作者', 16).trim(),
+    digest: body.digest === undefined ? '' : string(body.digest, '摘要', 120).trim(),
+    coverAssetId: body.coverAssetId === undefined ? undefined : string(body.coverAssetId, '封面素材编号'),
+  })
 })
 app.post('/api/projects/:id/share', (req, res) => res.status(201).json(createShare(readProject(req.params.id))))
 
@@ -421,6 +450,7 @@ app.use('/api', (_req, res) => res.status(404).json({ error: '找不到 API' }))
 if (existsSync(clientDist)) app.use(express.static(clientDist))
 const handleError: ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) return next(error)
+  if (error instanceof WeChatError) return res.status(error.status).json({ error: error.message, code: error.code, ip: error.ip })
   if (error instanceof HttpError) return res.status(error.status).json({ error: error.message })
   if (error instanceof multer.MulterError) return res.status(400).json({ error: '上传失败，请选择一张不超过 20 MB 的图片' })
   if (error.type === 'entity.parse.failed') return res.status(400).json({ error: '请求不是有效的 JSON' })

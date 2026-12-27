@@ -11,6 +11,7 @@ import { Conversation } from './Conversation'
 import { ExportTools, useExport } from './ExportTools'
 import { Settings } from './Settings'
 import { Share } from './Share'
+import { WeChatPublish } from './WeChatPublish'
 import { useDismissPopover } from './Popover'
 import { useProject } from './useProject'
 
@@ -263,6 +264,7 @@ export function App() {
           {project && <Appearance key={project.id} values={canvasState?.project.themeVars ?? project.themeVars}
             disabled={disabled} onPreview={setThemePreview} onChange={values => { void studio.changeTheme(values) }} />}
           {project && <Share key={`share-${project.id}`} projectId={project.id} disabled={disabled || !!studio.mutating} />}
+          {project && <WeChatPublish key={`wechat-${project.id}`} project={project} disabled={disabled || !!studio.mutating} />}
           <button className="button header-button" onClick={() => setSettingsOpen(true)}><Settings2 size={17} />设置</button>
         </div>
       </header>

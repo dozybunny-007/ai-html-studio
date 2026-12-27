@@ -147,7 +147,7 @@ async function nextFrames(page: Page) {
   }))
 }
 
-async function withRender<T>(
+export async function withRender<T>(
   res: Response, port: number, state: ProjectState, scale: number,
   run: (page: Page, height: number, cdp: CDPSession) => Promise<T>,
 ) {
@@ -261,25 +261,31 @@ function attachment(res: Response, title: string, extension: string, type: strin
   res.type(type).set('Content-Disposition', `attachment; filename="export.${extension}"; filename*=UTF-8''${encoded}`)
 }
 
+export function pngIntervals(lines: number[], height: number, scale: 2 | 3) {
+  const intervals = sliceIntervals(lines, height)
+  const oversized = intervals.findIndex(({ start, end }) => (end - start) * scale > pngPixelLimit)
+  if (oversized >= 0) {
+    const { start, end } = intervals[oversized]
+    throw new HttpError(400, `第 ${oversized + 1} 张分图高 ${end - start} px，${scale}× 导出超过 16000 px。请添加裁切线或降低倍率。`)
+  }
+  return intervals
+}
+
+export async function capturePng(cdp: CDPSession, width: number, { start, end }: { start: number; end: number }) {
+  const { data } = await cdp.send('Page.captureScreenshot', {
+    format: 'png', fromSurface: true, captureBeyondViewport: true,
+    clip: { x: 0, y: start, width, height: end - start, scale: 1 },
+  })
+  return Buffer.from(data, 'base64')
+}
+
 export async function exportPng(res: Response, port: number, state: ProjectState, scale: 2 | 3, lines: number[]) {
   const { title, canvasWidth } = state.project
   let directory: string | undefined
   try {
     const output = await withRender(res, port, state, scale, async (_page, height, cdp) => {
-      const intervals = sliceIntervals(lines, height)
-      const oversized = intervals.findIndex(({ start, end }) => (end - start) * scale > pngPixelLimit)
-      if (oversized >= 0) {
-        const { start, end } = intervals[oversized]
-        throw new HttpError(400, `第 ${oversized + 1} 张分图高 ${end - start} px，${scale}× 导出超过 16000 px。请添加裁切线或降低倍率。`)
-      }
-
-      async function capture({ start, end }: (typeof intervals)[number]) {
-        const { data } = await cdp.send('Page.captureScreenshot', {
-          format: 'png', fromSurface: true, captureBeyondViewport: true,
-          clip: { x: 0, y: start, width: canvasWidth, height: end - start, scale: 1 },
-        })
-        return Buffer.from(data, 'base64')
-      }
+      const intervals = pngIntervals(lines, height, scale)
+      const capture = (interval: (typeof intervals)[number]) => capturePng(cdp, canvasWidth, interval)
 
       if (intervals.length === 1) return { image: await capture(intervals[0]) }
 
@@ -365,7 +371,7 @@ export async function exportPptx(
   res.send(output)
 }
 
-const mimeTypes: Record<string, string> = {
+export const mimeTypes: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml',
   avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon',
 }
