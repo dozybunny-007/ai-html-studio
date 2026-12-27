@@ -14,7 +14,8 @@
     "test:ai": "node scripts/ai.mjs",
     "test:export": "node --import tsx scripts/export.mjs",
     "test:editor": "node --import tsx scripts/editor.mjs",
-    "test:wechat": "node --import tsx scripts/wechat.mjs"
+    "test:wechat": "node --import tsx scripts/wechat.mjs",
+    "test:agent": "node --import tsx scripts/agent.mjs"
   },
   "dependencies": {
     "@tailwindcss/browser": "^4.3.5",

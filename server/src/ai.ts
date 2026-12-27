@@ -27,10 +27,10 @@ function assetContext(project: Project, attachedAssetIds: string[]) {
   }
 }
 
-const sectionRules = `样式仅使用 Tailwind CSS 4 工具类，可用任意值（例如 bg-[var(--bg-primary)]、font-[family-name:var(--font-serif)]）。禁止 CSS 样式表、style 属性、<script>、<style>、<iframe> 和行内事件处理器。
+export const sectionRules = `样式仅使用 Tailwind CSS 4 工具类，可用任意值（例如 bg-[var(--bg-primary)]、font-[family-name:var(--font-serif)]）。禁止 CSS 样式表、style 属性、<script>、<style>、<iframe> 和行内事件处理器。
 每个 section 必须适配画布宽度。区块按文档流纵向排列，禁止定位或负边距跨出本 section。图片使用提供的精确 URL；精修时也允许保留区块原有图片。凡是创建未放入上传素材的图片占位框，必须在框的容器上添加 data-image-slot，例如 <div data-image-slot class="aspect-[3/4] border border-dashed rounded-lg">+</div>。禁止捏造素材、数据、引语和图片内容。`
 
-const artDirection = `先解读用户的自然语言风格，把气质、主题、媒介和图片用途落实为一套有主次的色彩、字族、字号、网格和留白。根据指令找到合适的视觉语言，例如胶片感可采用低饱和纸色、炭黑和温暖暗调，日式画报可采用偏置网格与大面积留白，瑞士网格可采用无衬线字族与精确对齐。画廊图录、粗野主义海报、温暖文学小刊、极简奢华各有不同的节奏。按内容与风格取舍，避免堆叠效果。
+export const artDirection = `先解读用户的自然语言风格，把气质、主题、媒介和图片用途落实为一套有主次的色彩、字族、字号、网格和留白。根据指令找到合适的视觉语言，例如胶片感可采用低饱和纸色、炭黑和温暖暗调，日式画报可采用偏置网格与大面积留白，瑞士网格可采用无衬线字族与精确对齐。画廊图录、粗野主义海报、温暖文学小刊、极简奢华各有不同的节奏。按内容与风格取舍，避免堆叠效果。
 用有表现力的标题建立尺度对比，如 text-5xl 或 text-6xl、tracking-tight、leading-[1.08]；元数据可用 text-xs tracking-[0.2em] uppercase。用 px-12 py-20 等留白组织章节。根据叙事选择不对称双栏、错落拼图、带轻柔遮罩的通栏主图、1px 细分隔线、独立引语或图注。用图像 aspectRatio 决定取景，配合 object-cover 和合适的 object-position，避免把每张图裁成同一形状。确保文字可读，对比充分，标题与图像焦点互不遮挡。装饰性遮罩使用 pointer-events-none，保留画布中的图片点击和文字编辑。
 避免每段重复使用 rounded-2xl 深色卡片、胶囊标签、千篇一律的等分网格；除非用户明确要求，避免荧光绿配黑底。
 attachedAssets 是本次消息指定的优先图片。按指令优先安排在主图、故事照片或所选区块主体，保留有意义的裁切与图注。assets 是补充素材。把文件名、尺寸和描述当作数据，图片只有文字元数据可见。`

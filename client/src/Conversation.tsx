@@ -1,6 +1,9 @@
-import { ArrowUp, FileText, ImagePlus, Images, LoaderCircle, Sparkles, Square, Undo2, X } from 'lucide-react'
+import { ArrowUp, Check, CircleAlert, FileText, ImagePlus, Images, LoaderCircle, Sparkles, Square, Undo2, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { documentExtensions, maxDocuments, missingApiKey, type ExtractedDocument, type AIDone, type AIEvent, type AIRequest } from '../../shared/ai'
+import type { AgentDone, AgentEvent, AgentInput, AgentPlan, AgentStep, AgentUsage } from '../../shared/agent'
+import { requestPlan } from './agent'
+import { AgentPlanCard } from './AgentPlanCard'
 import type { Asset, Project } from '../../shared/types'
 import { api, assetUrl, projectPath } from './api'
 import { useDismissPopover } from './Popover'
@@ -12,6 +15,7 @@ interface Turn {
   titles: string[]
   snapshotId?: string
   restored?: boolean
+  agent?: { input: AgentInput; plan?: AgentPlan; running?: boolean; steps: AgentStep[]; usage?: AgentUsage }
 }
 
 interface Props {
@@ -24,12 +28,14 @@ interface Props {
   onGlobal: () => void
   onSettings: () => void
   onRun: (request: AIRequest, signal: AbortSignal, onEvent: (event: AIEvent) => void) => Promise<AIDone | undefined>
+  onExecute: (input: AgentInput & { plan: AgentPlan }, signal: AbortSignal, onEvent: (event: AgentEvent) => void) => Promise<AgentDone | undefined>
   onRestore: (snapshotId: string) => Promise<boolean>
   onUpload: (files: File[]) => Promise<Asset[]>
   onCaption: (asset: Asset, caption: string) => void
 }
 
-export function Conversation({ context, composer, project, disabled, pendingChanges, hasApiKey, onGlobal, onSettings, onRun, onRestore, onUpload, onCaption }: Props) {
+export function Conversation({ context, composer, project, disabled, pendingChanges, hasApiKey, onGlobal, onSettings, onRun, onExecute, onRestore, onUpload, onCaption }: Props) {
+  const [agentMode, setAgentMode] = useState(false)
   const [draft, setDraft] = useState('')
   const [append, setAppend] = useState(false)
   const [turns, setTurns] = useState<Turn[]>([])
@@ -101,7 +107,7 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     const text = draft.trim() || (documents.length
       ? context ? '根据附加文档精修当前区块。' : '根据附加文档生成排版。'
       : '')
-    if (!text || locked || pendingChanges || uploadActive.current || active.current) return
+    if (!project || !text || locked || pendingChanges || uploadActive.current || active.current) return
     if (hasApiKey === false) {
       setNotice(true)
       return
@@ -114,7 +120,11 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     const request: AIRequest = context
       ? { kind: 'refine', blockId: context.id, prompt: text, attachedAssetIds, attachedDocuments }
       : { kind: 'generate', prompt: text, mode: append ? 'append' : 'replace', attachedAssetIds, attachedDocuments }
-    setTurns(previous => [...previous, { text, context: context?.label, status: '正在连接模型…', titles: [] }])
+    const input = { prompt: text, blockId: context?.id, attachedAssetIds, attachedDocuments }
+    setTurns(previous => [...previous, {
+      text, context: context?.label, status: agentMode ? '正在规划排版…' : '正在连接模型…', titles: [],
+      agent: agentMode ? { input, steps: [] } : undefined,
+    }])
     setDraft('')
     setAttachedIds([])
     setDocuments([])
@@ -124,6 +134,11 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     setNotice(false)
 
     try {
+      if (agentMode) {
+        const { plan } = await requestPlan(projectPath(project.id), input, controller.signal)
+        update(index, turn => ({ ...turn, status: '', agent: { input, plan, steps: [] } }))
+        return
+      }
       const result = await onRun(request, controller.signal, ({ event, data }) => {
         if (event === 'status') update(index, turn => ({ ...turn, status: data.message }))
         if (event === 'token') {
@@ -146,7 +161,8 @@ export function Conversation({ context, composer, project, disabled, pendingChan
         setDocuments(documents)
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'AI 请求失败'
+      const message = controller.signal.aborted ? (agentMode ? '已取消规划' : '已取消生成') :
+        error instanceof Error ? error.message : 'AI 请求失败'
       if (message === missingApiKey) setNotice(true)
       update(index, turn => ({ ...turn, status: message, titles: [] }))
       setDraft(draft)
@@ -158,21 +174,82 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     }
   }
 
+  async function execute(index: number, plan: AgentPlan) {
+    const agent = turns[index]?.agent
+    if (!agent?.plan || locked || pendingChanges || uploadActive.current || active.current) return
+    const controller = new AbortController()
+    active.current = controller
+    setBusy(true)
+    update(index, turn => ({ ...turn, status: '正在连接模型…', agent: { ...agent, plan, running: true, steps: [] } }))
+    try {
+      const result = await onExecute({ ...agent.input, plan }, controller.signal, ({ event, data }) => {
+        if (event === 'status') update(index, turn => ({ ...turn, status: data.message }))
+        if (event === 'usage') update(index, turn => ({ ...turn, agent: { ...turn.agent!, usage: data } }))
+        if (event === 'step') update(index, turn => {
+          const steps = turn.agent!.steps
+          return { ...turn, agent: { ...turn.agent!, steps: steps.some(step => step.id === data.id)
+            ? steps.map(step => step.id === data.id ? data : step) : [...steps, data] } }
+        })
+      })
+      update(index, turn => ({
+        ...turn, status: result?.summary ?? '已停止执行', snapshotId: result?.snapshotId,
+        agent: { ...turn.agent!, plan: result ? undefined : plan },
+      }))
+    } catch (error) {
+      update(index, turn => ({ ...turn, status: error instanceof Error ? error.message : '执行失败' }))
+    } finally {
+      update(index, turn => ({
+        ...turn, agent: { ...turn.agent!, running: false, steps: turn.agent!.steps.map(step =>
+          step.status === 'running' ? { ...step, status: 'error', detail: '执行中断' } : step) },
+      }))
+      active.current = null
+      setBusy(false)
+    }
+  }
+
+  const executing = turns.some(turn => turn.agent?.running)
+
   return (
     <aside className="conversation" aria-label="AI 对话">
-      <header className="panel-header"><Sparkles size={18} /><h2>AI 对话</h2></header>
+      <header className="panel-header"><Sparkles size={18} /><h2>AI 对话</h2>
+        <div className="mode-switch agent-mode" role="group" aria-label="AI 对话模式">
+          <button type="button" aria-pressed={!agentMode} disabled={busy} onClick={() => setAgentMode(false)}>快速</button>
+          <button type="button" aria-pressed={agentMode} disabled={busy} onClick={() => setAgentMode(true)}>Agent</button>
+        </div>
+      </header>
       <div className="chat-feed" ref={feed}>
         {turns.length ? turns.map((turn, index) => (
           <div className="chat-turn" key={index}>
             <div className="user-message">{turn.context && <span>{turn.context}</span>}{turn.text}</div>
             <div className="assistant-message">
-              <p role="status">{busy && index === turns.length - 1 && <LoaderCircle size={16} className="spinner" />}{turn.status}</p>
+              {turn.status && <p role="status">{(turn.agent?.running || (busy && !executing && index === turns.length - 1)) &&
+                <LoaderCircle size={16} className="spinner" />}{turn.status}</p>}
+              {turn.agent?.plan && !turn.agent.running && <AgentPlanCard plan={turn.agent.plan}
+                disabled={locked || pendingChanges || uploading} onConfirm={plan => void execute(index, plan)}
+                onCancel={() => update(index, previous => ({
+                  ...previous, status: '已取消方案', agent: { ...previous.agent!, plan: undefined },
+                }))} />}
+              {turn.agent && (turn.agent.running || turn.agent.usage) && <section className="agent-timeline" aria-label="执行时间线">
+                <div className="agent-timeline-header">
+                  <h3>执行时间线</h3>
+                  {turn.agent.usage && <span>共 {turn.agent.usage.steps} 步
+                    {turn.agent.usage.totalTokens > 0 && ` · ${turn.agent.usage.totalTokens.toLocaleString()} tokens`}</span>}
+                </div>
+                <ol>{turn.agent.steps.map(step => <li key={step.id} data-status={step.status}>
+                  {step.status === 'running' ? <LoaderCircle size={16} className="spinner" aria-label="运行中" />
+                    : step.status === 'done' ? <Check size={16} aria-label="已完成" /> : <CircleAlert size={16} aria-label="出错" />}
+                  <div><span>第 {step.step}/{turn.agent?.usage?.maxSteps ?? 8} 步</span> {step.summary}
+                    {step.detail && <p>{step.detail}</p>}</div>
+                </li>)}</ol>
+                {turn.agent.running && <button type="button" className="button" onClick={() => active.current?.abort()}>
+                  <Square size={14} />停止</button>}
+              </section>}
               {!!turn.titles.length && <p className="chat-blocks">{turn.titles.join(' · ')}</p>}
               {turn.snapshotId && <button type="button" className="chat-restore" disabled={locked || pendingChanges || turn.restored}
                 title="恢复到此次修改前的项目快照"
                 onClick={async () => {
                   if (turn.snapshotId && await onRestore(turn.snapshotId)) update(index, previous => ({ ...previous, restored: true }))
-                }}><Undo2 size={15} />{turn.restored ? '已撤回' : '撤回此次修改'}</button>}
+                }}><Undo2 size={15} />{turn.restored ? '已撤回' : turn.agent ? '撤回整轮修改' : '撤回此次修改'}</button>}
             </div>
           </div>
         )) : (
@@ -266,8 +343,8 @@ export function Conversation({ context, composer, project, disabled, pendingChan
                 ))}</div> : <p className="muted">上传的图片会显示在这里。</p>}
               </section>}
             </div>
-            {!context && <label className="append-toggle" title="保留当前区块，在页面末尾追加"><input type="checkbox" checked={append} disabled={locked} onChange={event => setAppend(event.target.checked)} />追加</label>}
-            {busy ? <button type="button" className="button send-button" onClick={() => active.current?.abort()}><Square size={14} />取消</button>
+            {!context && !agentMode && <label className="append-toggle" title="保留当前区块，在页面末尾追加"><input type="checkbox" checked={append} disabled={locked} onChange={event => setAppend(event.target.checked)} />追加</label>}
+            {executing ? null : busy ? <button type="button" className="button send-button" onClick={() => active.current?.abort()}><Square size={14} />取消</button>
               : <button className="primary-button send-button" aria-label="发送指令" disabled={locked || pendingChanges || uploading || (!draft.trim() && !documents.length)}><ArrowUp size={18} /></button>}
           </div>
         </div>

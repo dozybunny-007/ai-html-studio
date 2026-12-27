@@ -5,7 +5,13 @@ export async function streamAI(
   path: string, request: AIRequest, signal: AbortSignal, onEvent: (event: AIEvent) => void,
 ): Promise<AIDone> {
   const { kind, ...body } = request
-  const response = await apiFetch(`${path}/ai/${kind}`, {
+  return streamEvents<AIEvent>(`${path}/ai/${kind}`, body, signal, onEvent)
+}
+
+export async function streamEvents<E extends { event: string; data: unknown }>(
+  path: string, body: unknown, signal: AbortSignal, onEvent: (event: E) => void,
+): Promise<Extract<E, { event: 'done' }>['data']> {
+  const response = await apiFetch(path, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...aiHeaders() },
     body: JSON.stringify(body), signal,
   })
@@ -32,10 +38,10 @@ export async function streamAI(
         const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
         const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
         if (!event || !data) continue
-        const message = { event, data: JSON.parse(data) } as AIEvent
-        if (message.event === 'error') throw new Error(message.data.message)
-        if (message.event === 'done') return message.data
-        onEvent(message)
+        const message = { event, data: JSON.parse(data) } as E | { event: 'error'; data: { message: string } }
+        if (message.event === 'error') throw new Error((message.data as { message: string }).message)
+        if (message.event === 'done') return message.data as Extract<E, { event: 'done' }>['data']
+        onEvent(message as E)
       }
     }
   } finally {

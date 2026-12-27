@@ -9,6 +9,7 @@ import { mapProjectAssets, mapProjectThemeAssets, projectAssetPath, studioDocume
 import { stylePresets } from '../../shared/presets.js'
 import { maxDocumentChars, maxDocuments, type AttachedDocument } from '../../shared/ai.js'
 import { extractDocument } from './documents.js'
+import { executeAgent, normalizePlan, planAgent } from './agent/engine.js'
 import { generate, refine } from './ai.js'
 import { assetAccess, assetWorkspace } from './asset-access.js'
 import { closeExportBrowser, exportHtml, exportPdf, exportPng, exportPptx, renderState } from './export.js'
@@ -46,6 +47,7 @@ if (publicMode) {
 
   app.all([
     '/api/projects/:id/ai/*action',
+    '/api/projects/:id/agent/*action',
     '/api/projects/:id/export/*format',
     '/api/projects/:id/wechat/*action',
     '/api/projects/:id/share',
@@ -421,6 +423,22 @@ app.post('/api/projects/:id/ai/refine', (req, res) => {
   blockExists(state, blockId)
   const prompt = string(body.prompt, '精修指令', 20_000).trim() || bad('请输入精修指令')
   return refine(res, state, blockId, prompt, attachedAssets(state, body.attachedAssetIds), attachedDocuments(body.attachedDocuments))
+})
+app.post(['/api/projects/:id/agent/plan', '/api/projects/:id/agent/execute'], (req, res) => {
+  const state = readProject(string(req.params.id, '项目编号'))
+  const body = object(req.body)
+  const blockId = body.blockId === undefined ? undefined : string(body.blockId, '区块编号')
+  if (blockId !== undefined) blockExists(state, blockId)
+  const input = {
+    prompt: string(body.prompt, '排版指令', 20_000).trim() || bad('请输入排版指令'),
+    blockId,
+    attachedAssetIds: attachedAssets(state, body.attachedAssetIds),
+    attachedDocuments: attachedDocuments(body.attachedDocuments),
+  }
+  if (req.path.endsWith('/plan')) return planAgent(res, state, input, 8)
+  const requested = body.maxSteps === undefined ? 8 : body.maxSteps
+  if (typeof requested !== 'number' || !Number.isSafeInteger(requested) || requested < 1) return bad('执行步数无效')
+  return executeAgent(res, state, input, normalizePlan(body.plan, state), Math.min(requested, publicMode ? 10 : 12))
 })
 function configResponse() {
   const { apiKey, ...config } = getConfig()

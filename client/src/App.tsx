@@ -3,6 +3,8 @@ import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { generationMode, type AIDone, type AIEvent, type AIRequest } from '../../shared/ai'
 import { stylePresets } from '../../shared/presets'
 import type { Project, ProjectState } from '../../shared/types'
+import type { AgentDone, AgentEvent, AgentInput, AgentPlan } from '../../shared/agent'
+import { streamAgent } from './agent'
 import { streamAI } from './ai'
 import { api, prepareImage, readAIConfig, type ServerConfig } from './api'
 import { Appearance } from './Appearance'
@@ -208,6 +210,34 @@ export function App() {
     }
   }
 
+  async function runAgent(input: AgentInput & { plan: AgentPlan }, signal: AbortSignal, onEvent: (event: AgentEvent) => void) {
+    let result: AgentDone | undefined
+    let failure: unknown
+    setAIRunning(true)
+    setThemePreview(null)
+    setProjectsOpen(false)
+    try {
+      await studio.mutate(async (_current, path) => {
+        try {
+          result = await streamAgent(path, input, signal, event => {
+            if (event.event === 'preview') setPreview(event.data)
+            onEvent(event)
+          })
+          return result.state
+        } catch (error) {
+          if (!signal.aborted) throw error
+          setPreview(null)
+          return api<ProjectState>(path)
+        }
+      }, undefined, error => { failure = error })
+      if (failure) throw failure
+      return result
+    } finally {
+      setPreview(null)
+      setAIRunning(false)
+    }
+  }
+
   const exportTools = <ExportTools exporter={exporter} projectId={project?.id}
     disabled={studio.loading || aiRunning || !!studio.mutating} />
   const canvasState = preview ?? (state && themePreview
@@ -272,7 +302,7 @@ export function App() {
         style={{ '--chat-width': `${chatWidth}px` } as CSSProperties}>
         <Conversation key={`conversation-${project?.id ?? 'empty'}`} context={context} composer={composer} project={project}
           disabled={disabled} pendingChanges={!!studio.mutating} hasApiKey={hasApiKey}
-          onGlobal={() => setContextId(null)} onSettings={() => setSettingsOpen(true)} onRun={runAI}
+          onGlobal={() => setContextId(null)} onSettings={() => setSettingsOpen(true)} onRun={runAI} onExecute={runAgent}
           onUpload={upload} onCaption={(asset, caption) => {
             void studio.mutate((_current, path) => api<ProjectState>(`${path}/assets/${asset.id}`, 'PATCH', { caption }))
           }}
