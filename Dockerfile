@@ -23,9 +23,13 @@ ENV NODE_ENV=production \
     CHROME_PATH=/usr/bin/chromium \
     STUDIO_DOCKER=1 \
     STUDIO_PUBLIC=1 \
+    TRUST_PROXY=1 \
+    EXPORT_CONCURRENCY=1 \
     HOST=0.0.0.0 \
     PORT=3001 \
     STUDIO_STORAGE_ROOT=/app/storage
+RUN mkdir -p /app/storage
+VOLUME ["/app/storage"]
 EXPOSE 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
     CMD ["node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/api/health').then(r => { if (!r.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]
