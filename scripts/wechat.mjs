@@ -191,7 +191,7 @@ try {
     } })
   }, workspace)
   assert.equal((await page.goto(origin)).status(), 200, 'Run npm run build before test:wechat')
-  const open = () => page.locator('.topbar button[aria-haspopup="dialog"]').click()
+  const open = () => page.locator('.view-controls button[aria-haspopup="dialog"]::-p-text(公众号)').click()
   const draftTab = () => page.locator('.wechat-tabs [role="tab"]:last-child').click()
   await open()
   await page.waitForSelector('dialog.wechat-dialog[open]')

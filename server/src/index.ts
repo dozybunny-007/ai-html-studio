@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { basename, dirname, join, resolve } from 'node:path'
 import express, { type ErrorRequestHandler } from 'express'
 import multer from 'multer'
-import { canvasWidths, type Asset, type CanvasWidth, type ProjectState } from '../../shared/types.js'
+import { canvasWidths, projectFolderId, untitledProject, type Asset, type CanvasWidth, type ProjectState } from '../../shared/types.js'
 import { mapProjectAssets, mapProjectThemeAssets, projectAssetPath, studioDocument, tailwindRuntimePath } from '../../shared/render.js'
 import { stylePresets } from '../../shared/presets.js'
 import { maxDocumentChars, maxDocuments, type AttachedDocument } from '../../shared/ai.js'
@@ -24,6 +24,7 @@ import {
   assetsPath, checkAssetQuota, createProject, currentWorkspace, defaultWorkspace, deleteProject, getConfig,
   HttpError, initStorage, inWorkspace, listProjects, listSnapshots, readProject, restoreSnapshot, safeId,
   safeWorkspace, saveConfig, saveProject, seedWorkspace, undoProject, writeAtomic,
+  createFolder, deleteFolder, listFolders, readChat, saveChat, updateFolder,
 } from './store.js'
 
 const app = express()
@@ -115,22 +116,43 @@ function section(value: unknown, id: string) {
   return sectionHtml(string(value, '区块 HTML', 3_000_000), id)
 }
 
+function folderId(value: unknown) {
+  const folders = listFolders()
+  if (value === undefined) return projectFolderId({}, folders)
+  if (typeof value !== 'string' || !folders.some(folder => folder.id === value)) return bad('分类无效')
+  return value
+}
+
+function projectTitle(value: unknown, blank: boolean) {
+  if (blank && (value === undefined || (typeof value === 'string' && !value.trim()))) return untitledProject
+  return title(value)
+}
+
+app.get('/api/folders', (_req, res) => res.json(listFolders()))
+app.post('/api/folders', (req, res) => res.status(201).json(createFolder(title(object(req.body).name))))
+app.patch('/api/folders/:folderId', (req, res) => res.json(updateFolder(req.params.folderId, title(object(req.body).name))))
+app.delete('/api/folders/:folderId', (req, res) => {
+  deleteFolder(req.params.folderId)
+  res.status(204).end()
+})
+
 app.get('/api/projects', (_req, res) => {
   seedWorkspace(() => makeDemo(repo))
   res.json(listProjects())
 })
 app.post('/api/projects', (req, res) => {
   const body = object(req.body)
+  const blank = body.blank === true
   const now = new Date().toISOString()
   const id = randomUUID()
   const blockId = randomUUID()
   const state: ProjectState = {
     project: {
-      id, title: title(body.title), canvasWidth: width(body.canvasWidth ?? 750),
-      themeVars: {}, blockOrder: [blockId], blockTitles: { [blockId]: '开篇' },
+      id, title: projectTitle(body.title, blank), folderId: folderId(body.folderId), canvasWidth: width(body.canvasWidth ?? 750),
+      themeVars: {}, blockOrder: blank ? [] : [blockId], blockTitles: blank ? {} : { [blockId]: '开篇' },
       sliceLines: [], assets: [], createdAt: now, updatedAt: now,
     },
-    blocks: {
+    blocks: blank ? {} : {
       [blockId]: `<section data-block-id="${blockId}" class="px-16 py-24"><h1 class="text-5xl font-bold">在这里写下标题</h1><p class="mt-6 text-xl text-[var(--text-muted)]">双击这段文字开始编辑。</p></section>`,
     },
   }
@@ -138,6 +160,13 @@ app.post('/api/projects', (req, res) => {
   res.status(201).json(state)
 })
 app.get('/api/projects/:id', (req, res) => res.json(readProject(req.params.id)))
+app.get('/api/projects/:id/chat', (req, res) => res.json(readChat(req.params.id)))
+app.put('/api/projects/:id/chat', (req, res) => {
+  const { turns } = object(req.body)
+  if (!Array.isArray(turns)) return bad('对话记录必须是数组')
+  saveChat(req.params.id, turns)
+  res.status(204).end()
+})
 function renderPort() {
   const address = listener.address()
   if (!address || typeof address === 'string') throw new HttpError(500, '导出服务尚未启动。')
@@ -235,7 +264,8 @@ app.patch('/api/projects/:id', (req, res) => {
   const next = structuredClone(previous)
   const { project } = next
   const body = object(req.body)
-  if ('title' in body) project.title = title(body.title)
+  if ('title' in body) project.title = projectTitle(body.title, body.blank === true)
+  if ('folderId' in body) project.folderId = folderId(body.folderId)
   if ('canvasWidth' in body) project.canvasWidth = width(body.canvasWidth)
   if ('themeVars' in body) {
     project.themeVars = Object.fromEntries(Object.entries(object(body.themeVars)).map(([key, value]) => {

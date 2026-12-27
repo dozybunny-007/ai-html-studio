@@ -1,8 +1,8 @@
-import { ChevronDown, CodeXml, PenLine, Plus, ScanLine, Settings2, Trash2, Undo2, X } from 'lucide-react'
-import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
+import { PanelLeft, PenLine, ScanLine, Settings2, Undo2, X } from 'lucide-react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { generationMode, type AIDone, type AIEvent, type AIRequest } from '../../shared/ai'
 import { stylePresets } from '../../shared/presets'
-import type { Project, ProjectState } from '../../shared/types'
+import { projectFolderId, type Project, type ProjectState } from '../../shared/types'
 import type { AgentDone, AgentEvent, AgentInput, AgentPlan } from '../../shared/agent'
 import type { AssetMatchResponse } from '../../shared/inspection'
 import { streamAgent } from './agent'
@@ -15,14 +15,14 @@ import { ExportTools, useExport } from './ExportTools'
 import { Settings } from './Settings'
 import { Share } from './Share'
 import { WeChatPublish } from './WeChatPublish'
-import { useDismissPopover } from './Popover'
+import { NameEditor, Sidebar } from './Sidebar'
 import { useProject } from './useProject'
 
 const defaultChatWidth = 500
 const chatWidthKey = 'studio-chat-width'
 
-function clampChatWidth(width: number) {
-  return Math.max(360, Math.min(width, 720, Math.floor(window.innerWidth * 0.55)))
+function clampChatWidth(width: number, workspaceWidth: number) {
+  return Math.max(360, Math.min(width, 720, Math.floor(workspaceWidth * 0.55)))
 }
 
 export function App() {
@@ -56,11 +56,12 @@ export function App() {
   const [localAI, setLocalAI] = useState(readAIConfig)
   const hasApiKey = localAI?.apiKey ? true : serverConfig &&
     serverConfig.hasServerApiKey && (!localAI || localAI.baseUrl === serverConfig.baseUrl)
-  const [createOpen, setCreateOpen] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem('studio-sidebar-open') !== 'false')
+  const [renamingId, setRenamingId] = useState<string>()
+  const [focusNext, setFocusNext] = useState(false)
+  const [chatBusy, setChatBusy] = useState(false)
+  const folder = project && studio.folders.find(item => item.id === projectFolderId(project, studio.folders))
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [projectsOpen, setProjectsOpen] = useState(false)
-  const projectPicker = useRef<HTMLDivElement>(null)
-  useDismissPopover(projectsOpen, projectPicker, () => setProjectsOpen(false))
   const canvas = useRef<CanvasHandle>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
   const disabled = !project || studio.loading || sliceMode || aiRunning
@@ -96,9 +97,30 @@ export function App() {
     void studio.mutate((_current, path) => api<ProjectState>(`${path}/undo`, 'POST'))
   }
 
+  function toggleSidebar() {
+    setSidebarOpen(open => !open)
+  }
+
+  useEffect(() => {
+    localStorage.setItem('studio-sidebar-open', String(sidebarOpen))
+  }, [sidebarOpen])
+
+  useEffect(() => {
+    if (!focusNext || studio.loading) return
+    composer.current?.focus()
+    setFocusNext(false)
+  }, [focusNext, studio.loading])
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.key.toLowerCase() !== 'z' || createOpen || settingsOpen) return
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || settingsOpen) return
+      const key = event.key.toLowerCase()
+      if (key === 'b') {
+        event.preventDefault()
+        toggleSidebar()
+        return
+      }
+      if (key !== 'z') return
       if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]')) return
       event.preventDefault()
       undo()
@@ -108,6 +130,7 @@ export function App() {
   })
 
   function resetWorkspace() {
+    setRenamingId(undefined)
     exporter.clearError()
     changeSelection(null, false)
     setSliceMode(false)
@@ -216,7 +239,6 @@ export function App() {
     let failure: unknown
     setAIRunning(true)
     setThemePreview(null)
-    setProjectsOpen(false)
     try {
       await studio.mutate(async (_current, path) => {
         try {
@@ -258,41 +280,38 @@ export function App() {
     : state)
 
   return (
-    <div className="studio">
+    <div className="studio" data-sidebar-open={sidebarOpen}>
+      {sidebarOpen && <Sidebar folders={studio.folders} projects={studio.projects} selectedId={project?.id}
+        runningId={chatBusy || aiRunning ? project?.id : undefined} disabled={studio.loading || chatBusy || aiRunning}
+        model={hasApiKey ? localAI?.model ?? serverConfig?.model ?? '未配置模型' : '未配置模型'}
+        onSelect={id => {
+          if (id === project?.id) return
+          resetWorkspace()
+          void studio.load(id)
+        }} onCreate={async folderId => {
+          const created = await studio.create(folderId)
+          if (created) {
+            resetWorkspace()
+            setFocusNext(true)
+          }
+          return created
+        }} onRename={studio.rename} onRemove={async id => {
+          const removed = await studio.remove(id)
+          if (removed && id === project?.id) resetWorkspace()
+          return removed
+        }} onFolder={studio.changeFolder} onSettings={() => setSettingsOpen(true)} />}
       <header className="topbar">
         <div className="project-area">
-          <div className="brand"><span className="brand-mark"><CodeXml size={22} strokeWidth={2.3} /></span><h1>AI HTML <span>Studio</span></h1></div>
-          <div className="project-controls" ref={projectPicker}>
-            <button type="button" className="project-picker" aria-label="切换项目" aria-expanded={projectsOpen} disabled={aiRunning || studio.loading}
-              onClick={() => setProjectsOpen(open => !open)}>
-              <span className="project-name">{project?.title ?? (studio.loading ? '正在加载…' : '选择项目')}</span>
-              <ChevronDown size={15} />
-            </button>
-            {projectsOpen && <div className="studio-popover project-menu">
-              <div className="project-list">{studio.projects.map(item => (
-                <div key={item.id} className="project-row">
-                  <button type="button" aria-current={item.id === project?.id ? 'true' : undefined} onClick={() => {
-                    setProjectsOpen(false)
-                    if (item.id !== project?.id) { resetWorkspace(); void studio.load(item.id) }
-                  }}>
-                    <span className="project-name">{item.title}</span>
-                  </button>
-                  <button type="button" className="icon-button project-delete" aria-label={`删除项目 ${item.title}`} title="删除项目"
-                    onClick={async () => {
-                      if (!window.confirm(`确定要删除「${item.title}」吗？删除后无法恢复。`)) return
-                      const removed = await studio.remove(item.id)
-                      if (removed && item.id === project?.id) {
-                        resetWorkspace()
-                        setProjectsOpen(false)
-                      }
-                    }}>
-                    <Trash2 size={15} />
-                  </button>
-                </div>
-              ))}</div>
-              <button type="button" className="new-project" onClick={() => { setProjectsOpen(false); setCreateOpen(true) }}><Plus size={16} />新建项目</button>
-            </div>}
-          </div>
+          <button type="button" className="icon-button" aria-label="收起/展开侧栏" aria-expanded={sidebarOpen}
+            title="收起/展开侧栏 (Cmd/Ctrl+B)" onClick={toggleSidebar}><PanelLeft size={19} /></button>
+          {project && folder && <div className="breadcrumb" aria-label="当前作品">
+            <span className="project-name breadcrumb-folder" title={folder.name}>{folder.name}</span><span aria-hidden="true">/</span>
+            {renamingId === project.id ? <NameEditor label="推送名称" initial={project.title}
+              onSave={name => studio.rename(project.id, name)} onClose={() => setRenamingId(undefined)} />
+              : <span className="project-name breadcrumb-title" title={project.title} onDoubleClick={() => {
+                if (!studio.loading && !chatBusy && !aiRunning) setRenamingId(project.id)
+              }}>{project.title}</span>}
+          </div>}
         </div>
         <div className="mode-switch" role="group" aria-label="工作模式">
           <button aria-pressed={!sliceMode} onClick={() => setSliceMode(false)}><PenLine size={15} />编辑</button>
@@ -306,16 +325,17 @@ export function App() {
             title="撤销（Cmd/Ctrl+Z）" onClick={undo}><Undo2 size={17} />撤销</button>
           {project && <Appearance key={project.id} values={canvasState?.project.themeVars ?? project.themeVars}
             disabled={disabled} onPreview={setThemePreview} onChange={values => { void studio.changeTheme(values) }} />}
-          {project && <Share key={`share-${project.id}`} projectId={project.id} disabled={disabled || !!studio.mutating} />}
           {project && <WeChatPublish key={`wechat-${project.id}`} project={project} disabled={disabled || !!studio.mutating} />}
-          <button className="button header-button" onClick={() => setSettingsOpen(true)}><Settings2 size={17} />设置</button>
+          {project && <Share key={`share-${project.id}`} projectId={project.id} disabled={disabled || !!studio.mutating} />}
+          {!sidebarOpen && <button type="button" className="icon-button" aria-label="设置" title="设置"
+            onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></button>}
         </div>
       </header>
       <main className="workspace" data-resizing-chat={resizingChat}
         style={{ '--chat-width': `${chatWidth}px` } as CSSProperties}>
         <Conversation key={`conversation-${project?.id ?? 'empty'}`} context={context} composer={composer} project={project}
           disabled={disabled} pendingChanges={!!studio.mutating} hasApiKey={hasApiKey}
-          onGlobal={() => setContextId(null)} onSettings={() => setSettingsOpen(true)} onRun={runAI} onExecute={runAgent}
+          onBusy={setChatBusy} onRename={studio.rename} onGlobal={() => setContextId(null)} onSettings={() => setSettingsOpen(true)} onRun={runAI} onExecute={runAgent}
           onAutoMatch={autoMatch} onUpload={upload} onCaption={(asset, caption) => {
             void studio.mutate((_current, path) => api<ProjectState>(`${path}/assets/${asset.id}`, 'PATCH', { caption }))
           }}
@@ -336,7 +356,7 @@ export function App() {
           onPointerMove={event => {
             const drag = chatDrag.current
             if (drag?.pointerId !== event.pointerId) return
-            drag.width = clampChatWidth(Math.round(drag.startWidth + event.clientX - drag.startX))
+            drag.width = clampChatWidth(Math.round(drag.startWidth + event.clientX - drag.startX), event.currentTarget.parentElement!.clientWidth)
             setChatWidth(drag.width)
           }}
           onPointerUp={event => finishChatResize(event.pointerId)}
@@ -363,40 +383,6 @@ export function App() {
       {studio.error && <div className="notice" role="alert">
         <span>{studio.error}</span><button aria-label="关闭提示" onClick={() => studio.setError('')}><X size={16} /></button>
       </div>}
-      {createOpen && <NewProject onClose={() => setCreateOpen(false)} onCreate={async title => {
-        const created = await studio.create(title, 750)
-        if (created) { resetWorkspace(); setCreateOpen(false) }
-        return created
-      }} />}
     </div>
-  )
-}
-
-function NewProject({ onClose, onCreate }: { onClose: () => void; onCreate: (title: string) => Promise<boolean> }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const headingId = useId()
-  const [title, setTitle] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [failed, setFailed] = useState(false)
-  useEffect(() => {
-    const element = dialog.current!
-    element.showModal()
-    return () => { element.close() }
-  }, [])
-
-  return (
-    <dialog ref={dialog} className="studio-dialog" aria-labelledby={headingId} onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
-      <form onSubmit={async event => {
-        event.preventDefault()
-        setBusy(true)
-        setFailed(false)
-        if (!await onCreate(title.trim())) { setFailed(true); setBusy(false) }
-      }}>
-        <header><h2 id={headingId}>新建项目</h2><button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}><X size={18} /></button></header>
-        <label className="title-field">项目名称<input autoFocus value={title} required maxLength={120} placeholder="为项目命名" onChange={event => setTitle(event.target.value)} /></label>
-        {failed && <p className="form-error" role="alert">无法创建项目，请重试。</p>}
-        <footer><button type="button" className="button" disabled={busy} onClick={onClose}>取消</button><button className="primary-button" disabled={busy || !title.trim()}>{busy ? '创建中…' : '创建项目'}</button></footer>
-      </form>
-    </dialog>
   )
 }

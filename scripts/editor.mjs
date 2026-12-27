@@ -31,7 +31,7 @@ try {
     ...(process.platform === 'linux' && process.getuid?.() === 0 ? { args: ['--no-sandbox'] } : {}),
   })
   const page = await browser.newPage()
-  await page.setViewport({ width: 1440, height: 950 })
+  await page.setViewport({ width: 1440, height: 900 })
   assert.equal((await page.goto(origin)).status(), 200, 'Run npm run build before test:editor')
   const click = selector => page.locator(selector).click()
   const button = text => click(`button::-p-text(${text})`)
@@ -40,7 +40,47 @@ try {
     return (await page.waitForSelector('iframe[aria-label="项目实时画布"]')).contentFrame()
   }
 
-  await waitEnabled('[aria-label="切换项目"]')
+  async function clickCanvas(frame, selector, options) {
+    // The iframe's CSS transform scales its content coordinates into the workspace.
+    const point = await frame.$eval(selector, element => {
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      const { x, y, width, height } = element.getBoundingClientRect()
+      return { x: (x + width / 2) / innerWidth, y: (y + height / 2) / innerHeight }
+    })
+    const frameElement = await frame.frameElement()
+    const bounds = await frameElement.boundingBox()
+    await frameElement.dispose()
+    await page.mouse.click(bounds.x + point.x * bounds.width, bounds.y + point.y * bounds.height, options)
+  }
+
+  const toggleSidebar = '[title="收起/展开侧栏 (Cmd/Ctrl+B)"]'
+  const sidebar = '[aria-label="工作区侧栏"]'
+  const activeThread = '.sidebar-threads button[aria-current="page"]'
+  await waitEnabled(activeThread)
+  assert.equal(Math.round(await page.$eval(sidebar, panel => panel.getBoundingClientRect().width)), 240)
+  const resizeChat = async () => {
+    const before = await page.$eval('.conversation', element => element.getBoundingClientRect().width)
+    const splitter = await page.$eval('.chat-splitter', element => {
+      const { x, y, width, height } = element.getBoundingClientRect()
+      return { x: x + width / 2, y: y + height / 2 }
+    })
+    await page.mouse.move(splitter.x, splitter.y)
+    await page.mouse.down()
+    await page.mouse.move(splitter.x + 50, splitter.y, { steps: 5 })
+    await page.mouse.up()
+    assert.equal(await page.$eval('.conversation', element => element.getBoundingClientRect().width), before + 50)
+    await page.mouse.click(splitter.x + 50, splitter.y, { count: 2 })
+  }
+  await resizeChat()
+  await click(toggleSidebar)
+  assert.equal(await page.$(sidebar), null)
+  await resizeChat()
+  const modifier = process.platform === 'darwin' ? 'Meta' : 'Control'
+  await page.keyboard.down(modifier)
+  await page.keyboard.press('b')
+  await page.keyboard.up(modifier)
+  await waitEnabled(activeThread)
+  console.log('PASS  default two-level sidebar, toggle, keyboard shortcut and splitter in both layouts')
   const workspace = await page.evaluate(() => localStorage.getItem('studio-workspace-id'))
   assert.match(workspace, /^ws_[\w-]+$/)
   const headers = { 'X-Studio-Workspace': workspace }
@@ -165,21 +205,81 @@ try {
   })
   console.log('PASS  demo images, share page, live demo palette and fonts, browser-local provider preset')
 
-  await click('[aria-label="切换项目"]')
-  assert.doesNotMatch(await page.$eval('.project-menu', menu => menu.textContent), /750px/)
-  await button('新建项目')
-  assert.equal(await page.$eval('dialog', dialog => dialog.querySelectorAll('input').length), 1)
-  assert.doesNotMatch(await page.$eval('dialog', dialog => dialog.textContent), /1080|1200|小红书|宽屏|画布预设/)
-  await page.type('dialog input', '编辑测试')
-  await button('创建项目')
-  await page.waitForSelector('dialog', { hidden: true })
+  await click('[aria-label="新建分类"]')
+  await page.type('[aria-label="分类名称"]', '编辑测试分类')
+  await page.keyboard.press('Enter')
+  const folder = '.sidebar-folder:has(button[title="编辑测试分类"])'
+  const create = `${folder} [aria-label="在此分类下新建推送"]`
+  await click(create)
+  await page.waitForFunction(() => document.activeElement?.matches('[aria-label="编辑指令"]'))
   const id = await page.evaluate(() => localStorage.getItem('studio-project'))
-  let { project, blocks } = await projectState(id)
-  assert.equal(project.title, '编辑测试')
+  const { project, blocks: blankBlocks } = await projectState(id)
+  assert.equal(project.title, '未命名推送')
   assert.equal(project.canvasWidth, 750)
-  assert.equal(await page.$eval('[aria-label="切换项目"]', element => element.textContent.trim()), project.title)
-  const blockId = project.blockOrder[0]
-  console.log('PASS  project dialog requires only a name and creates a 750px canvas')
+  assert.deepEqual(project.blockOrder, [])
+  assert.deepEqual(blankBlocks, {})
+  assert.equal(await page.$('dialog[open]'), null)
+  await page.waitForFunction(() => document.querySelector('.chat-empty h3')?.textContent === '开始一篇新推送')
+  assert.equal(await page.$eval(folder + ' ' + activeThread, thread => thread.textContent.trim()), project.title)
+
+  const prompt = '生成一篇编辑测试推送'
+  const chatUrl = `${origin}/api/projects/${id}/chat`
+  await page.setRequestInterception(true)
+  const intercept = async request => {
+    if (request.url() !== `${origin}/api/projects/${id}/ai/generate`) return request.continue()
+    assert.equal(JSON.parse(request.postData()).prompt, prompt)
+    const added = await fetch(`${origin}/api/projects/${id}/blocks`, {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
+    })
+    assert.equal(added.status, 201)
+    const state = await added.json()
+    await request.respond({
+      status: 200, contentType: 'text/event-stream',
+      body: `event: done\ndata: ${JSON.stringify({ state, blocks: [{ title: '编辑测试区块' }] })}\n\n`,
+    })
+  }
+  page.on('request', intercept)
+  const saved = page.waitForResponse(response => response.url() === chatUrl && response.request().method() === 'PUT')
+  await page.locator('[aria-label="编辑指令"]').fill(prompt)
+  await click('[aria-label="发送指令"]')
+  assert.equal((await saved).status(), 204)
+  await page.setRequestInterception(false)
+  page.off('request', intercept)
+  assert.equal((await projectState(id)).project.title, prompt)
+  const history = await (await fetch(chatUrl, { headers })).json()
+  assert.deepEqual(history.map(({ text, mode, status, titles }) => ({ text, mode, status, titles })), [
+    { text: prompt, mode: 'quick', status: '已生成 1 个区块', titles: ['编辑测试区块'] },
+  ])
+
+  await page.locator('.breadcrumb-title').click({ count: 2 })
+  await page.waitForSelector('.breadcrumb [aria-label="推送名称"]')
+  await page.locator('.breadcrumb [aria-label="推送名称"]').fill('编辑测试')
+  await page.keyboard.press('Enter')
+  await page.waitForSelector('.sidebar-threads button[title="编辑测试"][aria-current="page"]')
+  await click('.sidebar-folder:has(button[title="默认项目"]) .sidebar-threads .tree-label')
+  await page.waitForSelector('.breadcrumb-folder[title="默认项目"]')
+  assert.equal(await page.$('.chat-turn'), null)
+  await click('.sidebar-threads button[title="编辑测试"]')
+  await page.waitForFunction(text => document.querySelector('.user-message')?.textContent === text, {}, prompt)
+  await click(folder + ' [aria-expanded="true"]')
+  await page.reload()
+  await page.waitForFunction(text => document.querySelector('.user-message')?.textContent === text, {}, prompt)
+  await page.waitForSelector(folder + ' [aria-expanded="false"]')
+
+  await click(create)
+  await page.waitForFunction(() => document.activeElement?.matches('[aria-label="编辑指令"]')
+    && document.querySelector('.breadcrumb-title')?.textContent === '未命名推送')
+  const removedId = await page.evaluate(() => localStorage.getItem('studio-project'))
+  const deleteThread = '[aria-label="删除推送 未命名推送"]'
+  await page.hover('.thread-row[data-active="true"]')
+  page.once('dialog', dialog => dialog.accept())
+  await click(deleteThread)
+  await page.waitForSelector(deleteThread, { hidden: true })
+  assert.equal((await fetch(`${origin}/api/projects/${removedId}`, { headers })).status, 404)
+  await click('.sidebar-threads button[title="编辑测试"]')
+  await page.waitForSelector('.sidebar-threads button[title="编辑测试"][aria-current="page"]')
+  const blockId = (await projectState(id)).project.blockOrder[0]
+  console.log('PASS  folder creation, blank thread focus, auto-title, inline rename, delete and persisted chat after switching and reload')
 
   const path = `${origin}/api/projects/${id}`
   const response = await fetch(`${path}/blocks/${blockId}`, {
@@ -187,7 +287,7 @@ try {
     body: JSON.stringify({ html: '<section class="px-16 py-24"><h1 class="font-serif text-5xl font-bold text-slate-900">中文标题</h1><h2>默认标题</h2><p class="font-sans text-lg">中文正文</p><code class="font-mono">Latin 0123</code></section>' }),
   })
   assert.equal(response.status, 200)
-  blocks = (await response.json()).blocks
+  const { blocks } = await response.json()
   await page.reload()
   let frame = await currentFrame()
   await frame.waitForSelector('h1')
@@ -237,9 +337,10 @@ try {
     await standalone.close()
   }
 
-  await frame.click('h1')
+  await page.bringToFront()
+  await clickCanvas(frame, 'h1')
   await page.waitForSelector('.text-style-bar')
-  await frame.click('h1', { count: 2 })
+  await clickCanvas(frame, 'h1', { count: 2 })
   await frame.waitForSelector('h1[contenteditable]')
   const waitForStyle = (family, size, color) => frame.waitForFunction((family, size, color) => {
     const computed = getComputedStyle(document.querySelector('h1'))
@@ -311,7 +412,7 @@ try {
     await click(`[aria-label="插入组件"] button::-p-text(${label})`)
   }
 
-  await frame.click('h1')
+  await clickCanvas(frame, 'h1')
   const paragraph = '#studio-content > section > p.mt-4'
   const divider = '#studio-content > section > hr'
   const callout = '#studio-content > section > div.rounded-xl'
@@ -331,7 +432,7 @@ try {
   assert.equal((await projectState(id)).blocks[blockId], insertedHtml)
   console.log('PASS  block insert menu, selected paragraph, rendered divider and callout persistence across reload')
 
-  await frame.click(paragraph)
+  await clickCanvas(frame, paragraph)
   const textBar = '[aria-label="文字样式"]'
   const bold = `${textBar} [aria-label="加粗"]`
   await page.waitForSelector(`${bold}[aria-pressed="false"]`)
@@ -355,11 +456,11 @@ try {
   await frame.waitForSelector(paragraph, { hidden: true })
   assert.equal(await undoEdit(), movedBack)
   await frame.waitForSelector(`${paragraph}.text-right`)
-  await frame.click('h1')
+  await clickCanvas(frame, 'h1')
   await page.waitForSelector(`${textBar} [aria-label="上移"]:disabled`)
   console.log('PASS  bold state, center and right alignment, sibling ordering, text deletion and Undo')
 
-  await frame.click(divider)
+  await clickCanvas(frame, divider)
   const dividerBar = '[aria-label="分隔线操作"]'
   await editorCommit(() => click(`${dividerBar} [aria-label="上移"]`))
   await frame.waitForSelector(`${divider} + p.mt-4`)
@@ -373,7 +474,7 @@ try {
 
   const photo = join(storage, 'editor-photo.png')
   await writeFile(photo, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+bJ64AAAAASUVORK5CYII=', 'base64'))
-  await frame.click('h1')
+  await clickCanvas(frame, 'h1')
   await openInsert('图片')
   await page.waitForSelector('[aria-label="插入图片"]')
   await editorCommit(async () => {
@@ -384,7 +485,7 @@ try {
   const image = `${figure} > img`
   await frame.waitForFunction(selector => document.querySelector(selector)?.naturalWidth > 0, {}, image)
   assert.equal(await frame.$eval(image, el => el.className), 'w-full rounded-xl object-cover')
-  await frame.click(image)
+  await clickCanvas(frame, image)
   const imagePanel = '[aria-label="图片样式"]'
   await page.waitForSelector(`${imagePanel} [aria-label="下移"]:disabled`)
   for (const [label, ratio, expected] of [['3:4', '3 / 4', 3 / 4], ['16:9', '16 / 9', 16 / 9]]) {

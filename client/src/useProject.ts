@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Project, ProjectState, SnapshotInfo } from '../../shared/types'
+import type { Folder, Project, ProjectState, SnapshotInfo } from '../../shared/types'
 import { api, projectPath } from './api'
 
 type Mutation = (current: ProjectState, path: string) => Promise<ProjectState>
@@ -8,6 +8,7 @@ type OptimisticChange = { id: string; html: string } | { themeVars: ThemeVars }
 
 export function useProject() {
   const [projects, setProjects] = useState<Project[]>([])
+  const [folders, setFolders] = useState<Folder[]>([])
   const [state, setState] = useState<ProjectState | null>(null)
   const [loading, setLoading] = useState(true)
   const [mutating, setMutating] = useState(0)
@@ -60,9 +61,10 @@ export function useProject() {
 
   useEffect(() => {
     let active = true
-    api<Project[]>('/projects').then(list => {
+    Promise.all([api<Project[]>('/projects'), api<Folder[]>('/folders')]).then(([list, folders]) => {
       if (!active) return
       setProjects(list)
+      setFolders(folders)
       const id = localStorage.getItem('studio-project')
       const initial = list.find(project => project.id === id) ?? list[0]
       if (initial) void load(initial.id)
@@ -75,11 +77,50 @@ export function useProject() {
     return () => { active = false }
   }, [])
 
-  async function create(title: string, canvasWidth: Project['canvasWidth']) {
+  async function create(folderId: string) {
     setError('')
     try {
-      const result = await api<ProjectState>('/projects', 'POST', { title, canvasWidth })
+      const result = await api<ProjectState>('/projects', 'POST', { folderId, blank: true })
+      setProjects(all => [result.project, ...all])
       return await load(result.project.id)
+    } catch (error) {
+      fail(error)
+      return false
+    }
+  }
+
+  async function rename(id: string, title: string) {
+    setError('')
+    if (current.current?.project.id === id) {
+      return !!await mutate((_current, path) => api<ProjectState>(path, 'PATCH', { title }))
+    }
+    try {
+      const { project } = await api<ProjectState>(projectPath(id), 'PATCH', { title })
+      setProjects(all => all.map(item => item.id === id ? project : item))
+      return true
+    } catch (error) {
+      fail(error)
+      return false
+    }
+  }
+
+  async function changeFolder(method: 'POST' | 'PATCH' | 'DELETE', id?: string, name?: string) {
+    setError('')
+    try {
+      const path = id ? `/folders/${encodeURIComponent(id)}` : '/folders'
+      if (method === 'DELETE') {
+        await queue.current
+        await api<void>(path, method)
+        const [folders, projects] = await Promise.all([api<Folder[]>('/folders'), api<Project[]>('/projects')])
+        const selected = projects.find(project => project.id === current.current?.project.id)
+        if (selected && current.current) apply({ ...current.current, project: selected })
+        setFolders(folders)
+        setProjects(projects)
+      } else {
+        const folder = await api<Folder>(path, method, { name })
+        setFolders(all => method === 'POST' ? [...all, folder] : all.map(item => item.id === folder.id ? folder : item))
+      }
+      return true
     } catch (error) {
       fail(error)
       return false
@@ -173,5 +214,5 @@ export function useProject() {
     }), { themeVars })
   }
 
-  return { projects, state, loading, mutating, canUndo, error, setError, load, create, remove, mutate, commit, changeTheme }
+  return { folders, projects, state, loading, mutating, canUndo, error, setError, load, create, rename, remove, changeFolder, mutate, commit, changeTheme }
 }

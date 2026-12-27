@@ -135,6 +135,34 @@ try {
   assert.equal(await (await request(`${url}/assets/${filename}`)).text(), svg)
   console.log('PASS  public HTML, Open Graph, CTA, copied asset and immutable share after editing and deleting source')
 
+  const folder = await (await request('/api/folders', {
+    method: 'POST', status: 201, headers: a, body: { name: '活动推送' },
+  })).json()
+  const folderPath = `/api/folders/${folder.id}`
+  await request(folderPath, { method: 'PATCH', status: 404, headers: b, body: { name: '越权修改' } })
+  const renamed = await (await request(folderPath, { method: 'PATCH', headers: a, body: { name: '活动复盘' } })).json()
+  assert.equal(renamed.name, '活动复盘')
+  await request('/api/projects', { method: 'POST', status: 400, headers: b, body: { folderId: folder.id, blank: true } })
+  const { project: blank } = await (await request('/api/projects', {
+    method: 'POST', status: 201, headers: a, body: { folderId: folder.id, blank: true },
+  })).json()
+  assert.equal(blank.folderId, folder.id)
+  assert.deepEqual(blank.blockOrder, [])
+  const blankPath = `/api/projects/${blank.id}`
+  const chat = `${blankPath}/chat`
+  assert.deepEqual(await (await request(chat, { headers: a })).json(), [])
+  await request(chat, { headers: b, status: 404 })
+  await request(chat, { method: 'PUT', headers: a, status: 400, body: { turns: {} } })
+  const turns = [{ text: '整理活动复盘', mode: 'quick', status: '已生成 1 个区块' }]
+  await request(chat, { method: 'PUT', headers: a, status: 204, body: { turns } })
+  await request(chat, { method: 'PUT', headers: a, status: 413, body: { turns: ['x'.repeat(2 * 1024 * 1024)] } })
+  assert.deepEqual(await (await request(chat, { headers: a })).json(), turns)
+  await request(folderPath, { method: 'DELETE', headers: a, status: 204 })
+  assert.equal((await (await request(blankPath, { headers: a })).json()).project.folderId, 'default')
+  await request('/api/folders/default', { method: 'DELETE', headers: a, status: 409 })
+  await request(blankPath, { method: 'DELETE', headers: a, status: 204 })
+  console.log('PASS  scoped folder CRUD, reassignment, last-folder protection and bounded chat persistence')
+
   for (let count = 1; count < 30; count++) {
     await request('/api/projects', { method: 'POST', status: 201, headers: b, body: { title: `项目 ${count}` } })
   }

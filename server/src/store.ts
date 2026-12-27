@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { Project, ProjectState, SnapshotInfo, StudioConfig } from '../../shared/types.js'
+import { defaultFolderId, maxChatBytes, maxChatTurns, projectFolderId, type Folder, type Project, type ProjectState, type SnapshotInfo, type StudioConfig } from '../../shared/types.js'
 
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message) }
@@ -38,6 +38,7 @@ const snapshotsPath = (id: string) => join(projectPath(id), 'snapshots')
 export const assetsPath = (id: string) => join(projectPath(id), 'assets')
 export const safeId = (id: string) => /^[a-z0-9][a-z0-9-]{0,79}$/.test(id)
 const projectFile = (id: string) => join(projectPath(id), 'project.json')
+const chatFile = (id: string) => join(workspacePath(), id, 'chat.json')
 
 function readJson<T>(path: string): T {
   return JSON.parse(readFileSync(path, 'utf8')) as T
@@ -64,6 +65,56 @@ export function initStorage() {
 export const getConfig = (): StudioConfig => ({ ...defaultConfig, ...readJson<StudioConfig>(configPath) })
 export const saveConfig = (config: StudioConfig) => writeJson(configPath, config)
 
+const foldersFile = () => join(workspacePath(), 'folders.json')
+
+export function listFolders(): Folder[] {
+  const path = foldersFile()
+  if (existsSync(path)) return readJson<Folder[]>(path)
+  const now = new Date().toISOString()
+  const folders = [{ id: defaultFolderId, name: '默认项目', createdAt: now, updatedAt: now }]
+  mkdirSync(workspacePath(), { recursive: true })
+  writeJson(path, folders)
+  return folders
+}
+
+export function createFolder(name: string): Folder {
+  const folders = listFolders()
+  const now = new Date().toISOString()
+  const folder = { id: randomUUID(), name, createdAt: now, updatedAt: now }
+  writeJson(foldersFile(), [...folders, folder])
+  return folder
+}
+
+export function updateFolder(id: string, name: string): Folder {
+  const folders = listFolders()
+  const folder = folders.find(item => item.id === id)
+  if (!folder) throw new HttpError(404, '找不到分类')
+  folder.name = name
+  folder.updatedAt = new Date().toISOString()
+  writeJson(foldersFile(), folders)
+  return folder
+}
+
+export function deleteFolder(id: string) {
+  const folders = listFolders()
+  const remaining = folders.filter(folder => folder.id !== id)
+  if (remaining.length === folders.length) throw new HttpError(404, '找不到分类')
+  if (!remaining.length) throw new HttpError(409, '工作区至少保留一个分类')
+  const fallback = projectFolderId({}, remaining)
+  const reassigned: Project[] = []
+  try {
+    for (const project of listProjects()) {
+      if (projectFolderId(project, folders) !== id) continue
+      writeJson(projectFile(project.id), { ...project, folderId: fallback })
+      reassigned.push(project)
+    }
+    writeJson(foldersFile(), remaining)
+  } catch (error) {
+    for (const project of reassigned) writeJson(projectFile(project.id), project)
+    throw error
+  }
+}
+
 export function listProjects(): Project[] {
   const directories = currentWorkspace() === defaultWorkspace ? [projectsPath, workspacePath()] : [workspacePath()]
   const ids = new Set(directories.flatMap(directory => (existsSync(directory) ? readdirSync(directory, { withFileTypes: true }) : [])
@@ -74,6 +125,7 @@ export function listProjects(): Project[] {
 }
 
 export function seedWorkspace(seed: () => void) {
+  listFolders()
   const directory = workspacePath()
   const marker = join(directory, '.initialized')
   if (existsSync(marker)) return
@@ -93,8 +145,27 @@ export function checkAssetQuota(incomingBytes: number) {
   if (total > 50 * 1024 * 1024) throw new HttpError(400, '每个工作区的素材总大小不能超过 50 MB')
 }
 
-export function readProject(id: string): ProjectState {
+function requireProject(id: string) {
   if (!safeId(id) || !existsSync(projectFile(id))) throw new HttpError(404, '找不到项目')
+}
+
+export function readChat(id: string): unknown[] {
+  requireProject(id)
+  const path = chatFile(id)
+  return existsSync(path) ? readJson<unknown[]>(path) : []
+}
+
+export function saveChat(id: string, turns: unknown[]) {
+  requireProject(id)
+  if (turns.length > maxChatTurns) throw new HttpError(413, '对话记录过长')
+  const data = JSON.stringify(turns)
+  if (Buffer.byteLength(data) > maxChatBytes) throw new HttpError(413, '对话记录过大')
+  mkdirSync(join(workspacePath(), id), { recursive: true })
+  writeAtomic(chatFile(id), data)
+}
+
+export function readProject(id: string): ProjectState {
+  requireProject(id)
   const project = readJson<Project>(projectFile(id))
   const blocks = Object.fromEntries(project.blockOrder.map(blockId => [
     blockId, readFileSync(join(blocksPath(id), `${blockId}.html`), 'utf8'),
@@ -119,6 +190,7 @@ export function createProject(state: ProjectState) {
 export function deleteProject(id: string) {
   readProject(id)
   rmSync(projectPath(id), { recursive: true })
+  rmSync(chatFile(id), { force: true })
 }
 
 function persist(state: ProjectState, previous?: ProjectState) {

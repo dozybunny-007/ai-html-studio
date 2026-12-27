@@ -5,12 +5,13 @@ import type { AgentDone, AgentEvent, AgentInput, AgentPlan, AgentStep, AgentUsag
 import type { AssetMatchResponse, InspectionReport, LayoutIssue } from '../../shared/inspection'
 import { requestPlan } from './agent'
 import { AgentPlanCard } from './AgentPlanCard'
-import type { Asset, Project } from '../../shared/types'
+import { maxChatBytes, maxChatTurns, untitledProject, type Asset, type Project } from '../../shared/types'
 import { api, assetUrl, projectPath } from './api'
 import { useDismissPopover } from './Popover'
 
 interface Turn {
   text: string
+  mode?: 'quick' | 'agent'
   context?: string
   status: string
   titles: string[]
@@ -20,6 +21,24 @@ interface Turn {
   agent?: { input: AgentInput; plan?: AgentPlan; running?: boolean; steps: AgentStep[]; usage?: AgentUsage }
 }
 
+const chatWrites = new Map<string, Promise<void>>()
+
+function saveHistory(path: string, history: Turn[]) {
+  const turns = history.slice(-maxChatTurns)
+  const encoder = new TextEncoder()
+  let bytes = 2 + Math.max(0, turns.length - 1)
+  for (const turn of turns) bytes += encoder.encode(JSON.stringify(turn)).length
+  while (bytes > maxChatBytes && turns.length > 1) {
+    bytes -= encoder.encode(JSON.stringify(turns.shift())).length + 1
+  }
+  const write = (chatWrites.get(path) ?? Promise.resolve()).catch(() => {})
+    .then(() => api<void>(path, 'PUT', { turns }))
+  chatWrites.set(path, write)
+  const clear = () => { if (chatWrites.get(path) === write) chatWrites.delete(path) }
+  void write.then(clear, clear)
+  return write
+}
+
 interface Props {
   context: { id: string; label: string } | null
   composer: React.RefObject<HTMLTextAreaElement | null>
@@ -27,6 +46,8 @@ interface Props {
   disabled: boolean
   pendingChanges: boolean
   hasApiKey: boolean | null
+  onBusy: (busy: boolean) => void
+  onRename: (id: string, title: string) => Promise<boolean>
   onGlobal: () => void
   onSettings: () => void
   onRun: (request: AIRequest, signal: AbortSignal, onEvent: (event: AIEvent) => void) => Promise<AIDone | undefined>
@@ -37,12 +58,16 @@ interface Props {
   onCaption: (asset: Asset, caption: string) => void
 }
 
-export function Conversation({ context, composer, project, disabled, pendingChanges, hasApiKey, onGlobal, onSettings, onRun, onExecute, onRestore, onAutoMatch, onUpload, onCaption }: Props) {
+export function Conversation({ context, composer, project, disabled, pendingChanges, hasApiKey, onBusy, onRename, onGlobal, onSettings, onRun, onExecute, onRestore, onAutoMatch, onUpload, onCaption }: Props) {
   const [agentMode, setAgentMode] = useState(false)
   const [draft, setDraft] = useState('')
   const [append, setAppend] = useState(false)
   const [turns, setTurns] = useState<Turn[]>([])
-  const [utilityRunning, setUtilityRunning] = useState(false)
+  const [historyReady, setHistoryReady] = useState(false)
+  const [historyError, setHistoryError] = useState('')
+  const [historyRetry, setHistoryRetry] = useState(0)
+  const savedTurns = useRef<Turn[]>([])
+  const [utilityRunning, setUtilityRunning] = useState<'inspect' | 'match' | null>(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(false)
   const [galleryOpen, setGalleryOpen] = useState(false)
@@ -60,6 +85,7 @@ export function Conversation({ context, composer, project, disabled, pendingChan
   const assets = project?.assets ?? []
   const attachments = attachedIds.flatMap(id => assets.filter(asset => asset.id === id))
   const locked = disabled || busy
+  const chatPath = project ? `${projectPath(project.id)}/chat` : undefined
   useDismissPopover(galleryOpen, gallery, () => setGalleryOpen(false))
 
   useEffect(() => {
@@ -67,6 +93,38 @@ export function Conversation({ context, composer, project, disabled, pendingChan
   }, [turns])
   useEffect(() => () => active.current?.abort(), [])
   useEffect(() => { if (hasApiKey) setNotice(false) }, [hasApiKey])
+
+  useEffect(() => { onBusy(busy) }, [busy, onBusy])
+
+  useEffect(() => {
+    if (!chatPath || historyReady) return
+    let active = true
+    void (chatWrites.get(chatPath) ?? Promise.resolve()).catch(() => {})
+      .then(() => api<Turn[]>(chatPath)).then(history => {
+        if (!active) return
+        const turns = history.filter(turn => turn && typeof turn.text === 'string' && Array.isArray(turn.titles))
+        savedTurns.current = turns
+        setTurns(turns)
+        setHistoryReady(true)
+        setHistoryError('')
+      }).catch(() => {
+        if (active) setHistoryError('无法加载对话记录')
+      })
+    return () => { active = false }
+  }, [chatPath, historyReady, historyRetry])
+
+  useEffect(() => {
+    if (!chatPath || !historyReady || busy || turns === savedTurns.current) return
+    let active = true
+    void saveHistory(chatPath, turns).then(() => {
+      if (!active) return
+      savedTurns.current = turns
+      setHistoryError('')
+    }).catch(() => {
+      if (active) setHistoryError('无法保存对话记录')
+    })
+    return () => { active = false }
+  }, [chatPath, historyReady, busy, turns, historyRetry])
 
   function update(index: number, change: (turn: Turn) => Turn) {
     setTurns(previous => previous.map((turn, current) => current === index ? change(turn) : turn))
@@ -108,10 +166,11 @@ export function Conversation({ context, composer, project, disabled, pendingChan
   }
 
   async function submit(repair?: { prompt: string; blockId?: string; attachedDocuments: AttachedDocument[] }) {
-    const text = repair?.prompt ?? (draft.trim() || (documents.length
-      ? context ? '根据附加文档精修当前区块。' : '根据附加文档生成排版。'
+    const sourceKind = documents.length ? '文档' : attachments.length ? '图片' : ''
+    const text = repair?.prompt ?? (draft.trim() || (sourceKind
+      ? context ? `根据附加${sourceKind}精修当前区块。` : `根据附加${sourceKind}生成排版。`
       : ''))
-    if (!project || !text || locked || pendingChanges || uploadActive.current || active.current) return
+    if (!project || !historyReady || !text || locked || pendingChanges || uploadActive.current || active.current) return
     if (hasApiKey === false) {
       setNotice(true)
       return
@@ -128,7 +187,7 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     const input = { prompt: text, blockId: repair ? repair.blockId : context?.id, attachedAssetIds, attachedDocuments }
     setTurns(previous => [...previous, {
       text: repair ? '根据自检报告生成修复方案' : text, context: repair ? undefined : context?.label,
-      status: isAgent ? '正在规划排版…' : '正在连接模型…', titles: [],
+      mode: isAgent ? 'agent' : 'quick', status: isAgent ? '正在规划排版…' : '正在连接模型…', titles: [],
       agent: isAgent ? { input, steps: [] } : undefined,
     }])
     if (!repair) {
@@ -142,6 +201,13 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     setNotice(false)
 
     try {
+      if (!repair && project.title === untitledProject && !project.blockOrder.length && !turns.some(turn => turn.mode)) {
+        const filename = documents[0]?.originalName ?? attachments[0]?.originalName
+        const source = draft.trim() || filename?.replace(/\.[^.]+$/, '') || text
+        const title = Array.from(source.replace(/\s+/g, ' ').trim()).slice(0, 24).join('')
+        if (title && !await onRename(project.id, title)) throw new Error('无法自动命名推送')
+        controller.signal.throwIfAborted()
+      }
       if (isAgent) {
         const { plan } = await requestPlan(projectPath(project.id), input, controller.signal)
         update(index, turn => ({ ...turn, status: '', agent: { input, plan, steps: [] } }))
@@ -218,14 +284,14 @@ export function Conversation({ context, composer, project, disabled, pendingChan
   }
 
   async function runUtility(action: 'inspect' | 'match') {
-    if (!project || locked || pendingChanges || uploadActive.current || active.current) return
+    if (!project || !historyReady || locked || pendingChanges || uploadActive.current || active.current) return
     const controller = new AbortController()
     active.current = controller
     const index = turns.length
     const title = action === 'inspect' ? '自检当前页' : '自动配图'
     const source = documents.map(document => ({ name: document.originalName, text: document.text }))
     setBusy(true)
-    setUtilityRunning(true)
+    setUtilityRunning(action)
     setTurns(previous => [...previous, { text: title, status: `正在${title}…`, titles: [] }])
     try {
       if (action === 'inspect') {
@@ -239,10 +305,10 @@ export function Conversation({ context, composer, project, disabled, pendingChan
         }))
       }
     } catch (error) {
-      if (!controller.signal.aborted) update(index, turn => ({ ...turn, status: error instanceof Error ? error.message : '操作失败' }))
+      update(index, turn => ({ ...turn, status: controller.signal.aborted ? '已停止自检' : error instanceof Error ? error.message : '操作失败' }))
     } finally {
       active.current = null
-      setUtilityRunning(false)
+      setUtilityRunning(null)
       setBusy(false)
     }
   }
@@ -265,18 +331,6 @@ export function Conversation({ context, composer, project, disabled, pendingChan
 
   return (
     <aside className="conversation" aria-label="AI 对话">
-      <header className="panel-header"><Sparkles size={18} /><h2>AI 对话</h2>
-        <div className="mode-switch agent-mode" role="group" aria-label="AI 对话模式">
-          <button type="button" aria-pressed={!agentMode} disabled={busy} onClick={() => setAgentMode(false)}>快速</button>
-          <button type="button" aria-pressed={agentMode} disabled={busy} onClick={() => setAgentMode(true)}>Agent</button>
-        </div>
-      </header>
-      {agentMode && <div className="agent-utilities" role="group" aria-label="页面工具">
-        <button type="button" className="tool-button" disabled={locked || pendingChanges || uploading}
-          onClick={() => void runUtility('inspect')}><ClipboardCheck size={16} />自检当前页</button>
-        <button type="button" className="tool-button" disabled={locked || pendingChanges || uploading}
-          onClick={() => void runUtility('match')}><Images size={16} />自动配图</button>
-      </div>}
       <div className="chat-feed" ref={feed}>
         {turns.length ? turns.map((turn, index) => (
           <div className="chat-turn" key={index}>
@@ -303,8 +357,6 @@ export function Conversation({ context, composer, project, disabled, pendingChan
                   <div><span>第 {step.step}/{turn.agent?.usage?.maxSteps ?? 10} 步</span> {step.summary}
                     {step.detail && <p>{step.detail}</p>}</div>
                 </li>)}</ol>
-                {turn.agent.running && <button type="button" className="button" onClick={() => active.current?.abort()}>
-                  <Square size={14} />停止</button>}
               </section>}
               {!!turn.titles.length && <p className="chat-blocks">{turn.titles.join(' · ')}</p>}
               {turn.snapshotId && <button type="button" className="chat-restore" disabled={locked || pendingChanges || turn.restored}
@@ -314,15 +366,21 @@ export function Conversation({ context, composer, project, disabled, pendingChan
                 }}><Undo2 size={15} />{turn.restored ? '已撤回' : turn.agent ? '撤回整轮修改' : '撤回此次修改'}</button>}
             </div>
           </div>
-        )) : (
+        )) : historyReady && project ? (
           <div className="chat-empty">
             <span className="chat-glyph"><Sparkles size={24} strokeWidth={1.7} /></span>
-            <h3>想设计什么样的页面？</h3>
-            <p>从风格、内容或一张图片开始。选中画布中的区块，可以继续精修。</p>
+            <h3>{project.blockOrder.length ? '想设计什么样的页面？' : '开始一篇新推送'}</h3>
+            <p>{project.blockOrder.length ? '从风格、内容或一张图片开始。选中画布中的区块，可以继续精修。' : '输入主题、拖入 Word/PDF 或照片，直接开始生成'}</p>
           </div>
-        )}
+        ) : null}
       </div>
       <form className="composer-area" onSubmit={event => { event.preventDefault(); void submit() }}>
+        {historyError && <div className="chat-notice">
+          <p role="alert">{historyError}</p><button type="button" onClick={() => {
+            setHistoryError('')
+            setHistoryRetry(value => value + 1)
+          }}>重试</button>
+        </div>}
         {(notice || hasApiKey === false) && <div className="chat-notice">
           <p role="status">{missingApiKey}</p><button type="button" onClick={onSettings}>打开设置</button>
         </div>}
@@ -380,6 +438,10 @@ export function Conversation({ context, composer, project, disabled, pendingChan
             event.currentTarget.value = ''
           }} />
           <div className="composer-footer">
+            <div className="mode-switch agent-mode" role="group" aria-label="AI 对话模式">
+              <button type="button" aria-pressed={!agentMode} disabled={busy} onClick={() => setAgentMode(false)}>快速</button>
+              <button type="button" aria-pressed={agentMode} disabled={busy} onClick={() => setAgentMode(true)}>Agent</button>
+            </div>
             <button type="button" className="tool-button" disabled={locked || uploading} onClick={() => picker.current?.click()}>
               {uploading ? <LoaderCircle size={16} className="spinner" /> : <ImagePlus size={16} />}{uploading ? '上传中…' : '上传图片'}
             </button>
@@ -406,8 +468,16 @@ export function Conversation({ context, composer, project, disabled, pendingChan
               </section>}
             </div>
             {!context && !agentMode && <label className="append-toggle" title="保留当前区块，在页面末尾追加"><input type="checkbox" checked={append} disabled={locked} onChange={event => setAppend(event.target.checked)} />追加</label>}
-            {executing || utilityRunning ? null : busy ? <button type="button" className="button send-button" onClick={() => active.current?.abort()}><Square size={14} />取消</button>
-              : <button className="primary-button send-button" aria-label="发送指令" disabled={locked || pendingChanges || uploading || (!draft.trim() && !documents.length)}><ArrowUp size={18} /></button>}
+            {agentMode && <div className="composer-utilities" role="group" aria-label="页面工具">
+              <button type="button" className="icon-button" aria-label="自检当前页" title="自检当前页" disabled={locked || !historyReady || pendingChanges || uploading}
+                onClick={() => void runUtility('inspect')}><ClipboardCheck size={16} /></button>
+              <button type="button" className="icon-button" aria-label="自动配图" title="自动配图" disabled={locked || !historyReady || pendingChanges || uploading}
+                onClick={() => void runUtility('match')}><Images size={16} /></button>
+            </div>}
+            {busy ? <button type="button" className="button send-button" aria-label="停止" title="停止"
+              disabled={utilityRunning === 'match'} onClick={() => active.current?.abort()}><Square size={14} /></button>
+              : <button className="primary-button send-button" aria-label="发送指令"
+                disabled={locked || !historyReady || pendingChanges || uploading || (!draft.trim() && !documents.length && !attachments.length)}><ArrowUp size={18} /></button>}
           </div>
         </div>
       </form>
