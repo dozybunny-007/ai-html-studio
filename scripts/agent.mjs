@@ -10,6 +10,16 @@ import puppeteer from 'puppeteer-core'
 import { chromePath } from '../server/src/export.ts'
 
 const plan = { summary: '杂志首页', themeDirection: '暖白与衬线字体', blocks: [{ id: 'cover', title: '原始标题', goal: '设计封面' }] }
+const visibleCopy = '赛事于2026年举办，采用分组出发并在现场安排路线指引和补给服务。'
+const omittedCopy = '志愿服务包含医疗急救演练、森林消防培训和夜间通信设备压力测试。'
+const documents = [{ name: '赛事说明.txt', text: `${visibleCopy}\n\n共有64队参赛，最长赛道160公里。\n\n${omittedCopy}` }]
+const fixture = `<section class="bg-white min-h-60"><h2>雪山与森林</h2>
+  <p class="text-[#ddd] text-base">${visibleCopy}</p>
+  <div class="w-[900px]">超出画布</div>
+  <div data-image-slot="雪山全景" class="w-48 aspect-[16/9] border border-dashed">雪山全景</div>
+  <div data-image-slot="森林步道" class="w-48 aspect-[3/4] border border-dashed">森林步道</div>
+  <div class="h-24 w-24 border border-dashed">图片待补</div>
+</section>`
 const requests = []
 let gate
 let mockError
@@ -57,6 +67,27 @@ const model = createServer(async (req, res) => {
       { action: 'write_block', args: { title, html: `<section><h1>${title}</h1></section>` } },
       { action: 'finish_task', args: { summary: '封面已排版' } },
     ]
+    if (prompt === 'self-inspect') {
+      const blockId = context.blocks[0].id
+      const selfCheck = [
+        { action: 'write_block', args: { blockId, title, html: fixture } },
+        { action: 'auto_match_assets', args: {} },
+        { action: 'inspect_layout', args: {} },
+        { action: 'write_block', args: { blockId, title, html: '<section class="min-h-60 bg-white text-black"><p>对比度已修复</p></section>' } },
+        { action: 'finish_task', args: { summary: '已配图、自检并修复区块' } },
+      ]
+      if (steps === 2) assert.equal(JSON.parse(body.messages.at(-1).content).result.filledCount, 3)
+      if (steps === 3) {
+        const { issues } = JSON.parse(body.messages.at(-1).content).result
+        assert.ok(issues.some(issue => issue.blockId === blockId && issue.kind === 'contrast'))
+        assert.ok(!issues.some(issue => issue.kind === 'empty_slot'))
+        assert.match(body.messages[0].content, /inspect_content/)
+        const matches = JSON.parse(body.messages.filter(message => message.role === 'tool')[1].content).result.assignments
+        const pictures = matches.map(({ assetId }) => context.assets.find(asset => asset.id === assetId))
+        selfCheck[3].args.html = `<section class="min-h-60 bg-white text-black"><p>对比度已修复</p>${pictures.map(({ url }) => `<img src="${url}" width="96" alt="素材">`).join('')}</section>`
+      }
+      actions.splice(0, actions.length, ...selfCheck)
+    }
     const { action, args } = actions[steps]
     return body.tools ? complete({
       tool_calls: [{ id: `call_${steps}`, type: 'function', function: { name: action, arguments: JSON.stringify(args) } }],
@@ -89,12 +120,12 @@ let snapshotDir
 const headers = {
   'X-Studio-Workspace': workspace, 'X-AI-Base-Url': baseUrl, 'X-AI-Api-Key': 'agent-key', 'X-AI-Model': 'mock-agent',
 }
-async function request(path, body, signal = AbortSignal.timeout(8000), method = body === undefined ? 'GET' : 'POST') {
+async function request(path, body, signal = AbortSignal.timeout(25_000), method = body === undefined ? 'GET' : 'POST') {
   const response = await fetch(origin + '/api' + path, {
     method, headers: { ...headers, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body), signal,
   })
-  if (!response.ok) assert.fail(mockError?.stack ?? `HTTP ${response.status}: ${await response.text()}`)
+  if (!response.ok) assert.fail(mockError?.stack ?? `HTTP ${response.status}: ${await response.text()}\n${output}`)
   return response
 }
 function events(text) {
@@ -246,6 +277,85 @@ try {
   const restored = await (await request(path)).json()
   assert.deepEqual({ ...restored, project: { ...restored.project, updatedAt: changed.project.updatedAt } }, changed)
   console.log('PASS  Chrome Agent mode, editable plan, live timeline and canvas, whole-run undo')
+
+  const blockId = changed.project.blockOrder[0]
+  await request(`${path}/blocks/${blockId}`, { html: fixture }, undefined, 'PUT')
+  async function uploadAsset(name, caption, width, height) {
+    const form = new FormData()
+    form.set('file', new Blob([`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#346854"/></svg>`],
+      { type: 'image/svg+xml' }), name)
+    form.set('caption', caption)
+    form.set('width', String(width))
+    form.set('height', String(height))
+    const response = await fetch(origin + '/api' + path + '/assets', { method: 'POST', headers, body: form })
+    assert.equal(response.status, 201)
+    const { assetId, project } = await response.json()
+    return project.assets.find(asset => asset.id === assetId)
+  }
+  const wrongRatio = await uploadAsset('first.svg', '雪山全景', 90, 160)
+  const mountain = await uploadAsset('second.svg', '雪山全景', 160, 90)
+  const forest = await uploadAsset('third.svg', '森林步道', 90, 120)
+  const uncaptioned = await uploadAsset('unlabelled.svg', '', 100, 100)
+  const beforeMatch = await (await request(path)).json()
+  const originalSnapshots = await readdir(snapshotDir)
+  const report = await (await request(path + '/inspect', { attachedDocuments: documents })).json()
+  for (const kind of ['contrast', 'overflow', 'empty_slot']) {
+    assert.ok(report.layout.issues.some(issue => issue.kind === kind && issue.blockId === blockId), JSON.stringify(report))
+  }
+  assert.ok(report.layout.totalHeight > 0)
+  assert.deepEqual(report.content.missingNumbers, ['64队', '160公里'])
+  assert.ok(report.content.omittedSections.some(section => section.excerpt.includes(omittedCopy)))
+  assert.deepEqual(await (await request(path)).json(), beforeMatch)
+  assert.deepEqual(await readdir(snapshotDir), originalSnapshots)
+  console.log('PASS  Chromium layout inspection, missing metrics and omitted source paragraphs')
+
+  const match = await (await request(path + '/assets/auto-match', {})).json()
+  assert.equal(match.result.filledCount, 3)
+  assert.equal(match.result.remainingSlots, 0)
+  assert.equal(match.result.uncaptionedCount, 1)
+  assert.deepEqual(match.result.assignments.map(item => item.assetId).sort(), [mountain.id, forest.id, uncaptioned.id].sort())
+  assert.ok(!match.result.assignments.some(item => item.assetId === wrongRatio.id))
+  assert.match(match.state.blocks[blockId], /aspect-\[16\/9\][^"]*\boverflow-hidden\b[^"]*\bborder-solid\b"><img [^>]*alt="雪山全景"/)
+  assert.doesNotMatch(match.state.blocks[blockId], /data-image-slot|border-dashed/)
+  assert.ok((await (await request(path + '/snapshots')).json()).some(snapshot =>
+    snapshot.id === match.snapshotId && snapshot.label === '自动配图'))
+  const noMatch = await (await request(path + '/assets/auto-match', {})).json()
+  assert.equal(noMatch.result.filledCount, 0)
+  assert.equal(noMatch.snapshotId, undefined)
+  assert.deepEqual(noMatch.state, match.state)
+  const undone = await (await request(path + '/undo', {})).json()
+  assert.deepEqual({ ...undone, project: { ...undone.project, updatedAt: beforeMatch.project.updatedAt } }, beforeMatch)
+  console.log('PASS  caption and aspect matching, legacy slot, no-op and auto-match undo')
+
+  const selfCheck = await request(path + '/agent/execute', { prompt: 'self-inspect', plan })
+  const selfEvents = events(await selfCheck.text())
+  assert.deepEqual(selfEvents.filter(item => item.event === 'step' && item.data.status === 'done').map(item => item.data.tool),
+    ['write_block', 'auto_match_assets', 'inspect_layout', 'write_block', 'finish_task'])
+  assert.equal(selfEvents.at(-1).event, 'done', JSON.stringify(selfEvents.at(-1)))
+  assert.match(selfEvents.at(-1).data.state.blocks[blockId], /对比度已修复/)
+  await request(path + '/undo', {})
+  console.log('PASS  Agent writes, matches, inspects and fixes a flagged block before finishing')
+
+  await page.reload()
+  await button('Agent')
+  const activeFrame = await (await page.waitForSelector('iframe[aria-label="项目实时画布"]')).contentFrame()
+  await activeFrame.waitForSelector('[data-image-slot]')
+  const utility = text => page.locator(`[aria-label="页面工具"] button::-p-text(${text})`).click()
+  await utility('自检当前页')
+  assert.match(await page.locator('.inspection-card').map(node => node.textContent).wait(), /对比度/)
+  await button('让 Agent 自动修复')
+  await page.waitForSelector('.agent-plan')
+  const repairContext = JSON.parse(requests.at(-1).messages[1].content)
+  assert.equal(repairContext.blockId, blockId)
+  assert.match(repairContext.prompt, /contrast/)
+  await page.locator('.agent-plan button::-p-text(取消)').click()
+  await utility('自动配图')
+  await page.waitForFunction(() => document.querySelector('.chat-turn:last-child [role="status"]')?.textContent.includes('已填充 3 处'))
+  await activeFrame.waitForSelector('img[alt="雪山全景"]')
+  await page.locator('.chat-turn:last-child .chat-restore').click()
+  await activeFrame.waitForSelector('[data-image-slot]')
+  console.log('PASS  Chrome inspection report, targeted repair plan, auto-match and undo')
+
 } finally {
   gate?.release.resolve()
   await browser?.close()

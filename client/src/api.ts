@@ -53,10 +53,10 @@ export function aiHeaders() {
   }).filter(([, value]) => Boolean(value)))
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const form = body instanceof FormData
   const response = await apiFetch(path, {
-    method,
+    method, signal,
     headers: body !== undefined && !form ? { 'Content-Type': 'application/json' } : undefined,
     body: body === undefined ? undefined : form ? body : JSON.stringify(body),
   })

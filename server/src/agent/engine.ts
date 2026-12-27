@@ -97,7 +97,7 @@ export async function planAgent(res: Response, state: ProjectState, input: Agent
       model, messages: [
         { role: 'system', content: `${guidance}
 只输出 JSON，格式为 {"summary":"…","themeDirection":"…","themeVars":{},"blocks":[{"id":"…","title":"…","goal":"…","suggestedAssets":[]}]}
-可省略 themeVars 和 suggestedAssets。素材建议使用素材编号。区块标题和目标必须明确。规划须在 ${maxSteps} 次工具调用内完成（包括主题设置和结束）。` },
+可省略 themeVars 和 suggestedAssets。素材建议使用素材编号。区块标题和目标必须明确。规划须在 ${maxSteps} 次工具调用内完成（包括主题设置、配图、自检、修复和结束）。` },
         { role: 'user', content: JSON.stringify(context(state, input)) },
       ],
     }, { signal: abort.signal })
@@ -119,7 +119,7 @@ function toolsUnsupported(error: unknown) {
 }
 
 export async function executeAgent(
-  res: Response, before: ProjectState, input: AgentInput, plan: AgentPlan, maxSteps: number,
+  res: Response, before: ProjectState, input: AgentInput, plan: AgentPlan, maxSteps: number, port: number,
 ) {
   const { client, model } = await connect(res)
   if (res.destroyed) return
@@ -137,7 +137,10 @@ export async function executeAgent(
   const usage = { steps: 0, maxSteps, promptTokens: 0, completionTokens: 0, totalTokens: 0 }
   const system = `${guidance}
 按确认方案逐项执行。计划区块 id 是方案标识，已有区块的真实编号见项目大纲。
-按用户要求保留或修改已有区块。使用工具保存 HTML，每个区块单独写入。完成后调用 finish_task。
+按用户要求保留或修改已有区块。使用工具保存 HTML，每个区块单独写入。
+写完计划中的区块后，如果有图片占位且有项目素材，调用 auto_match_assets。然后调用 inspect_layout；提供来源文档时再调用 inspect_content。
+根据检查结果调用 write_block，仅修复有问题的区块。精修模式下只修复所选区块，其他区块的问题可在总结中说明。
+必要时用 get_project_state 和真实 blockId 读取待修复区块。最后调用 finish_task，概述完成的排版、配图、核查结果和仍需处理的问题。
 最多可执行 ${maxSteps} 次工具调用（含结束工具）。`
   const messages: ChatCompletionMessageParam[] = [
     { role: 'system', content: system },
@@ -192,14 +195,17 @@ export async function executeAgent(
         emit('usage', usage)
         try {
           if (!tool) throw new HttpError(502, '模型调用了未注册的工具')
-          if (input.blockId && tool.mutates && tool.name !== 'write_block') throw new HttpError(502, '区块精修只能修改所选区块')
+          if (input.blockId && tool.mutates && !['write_block', 'auto_match_assets'].includes(tool.name)) throw new HttpError(502, '区块精修只能修改所选区块')
           if (tool.completes && index !== calls.length - 1) throw new HttpError(502, '结束工具必须是本批最后一步')
           const args = record(jsonMode ? call.args : parseJson(call.args))
-          const result = tool.execute(args, { draft, blockId: input.blockId })
+          const result = await tool.execute(args, {
+            draft, blockId: input.blockId, port, attachedDocuments: input.attachedDocuments, signal: abort.signal, response: res,
+          })
+          abort.signal.throwIfAborted()
           const detail = typeof result.title === 'string' ? result.title : undefined
           if (tool.completes) summary = String(result.summary)
           emit('step', { ...step, detail, status: 'done' })
-          if (tool.mutates) {
+          if (tool.mutates && (tool.name !== 'auto_match_assets' || Number(result.filledCount) > 0)) {
             edited = true
             emit('preview', draft)
           }

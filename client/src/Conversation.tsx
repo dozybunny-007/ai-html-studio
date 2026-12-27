@@ -1,7 +1,8 @@
-import { ArrowUp, Check, CircleAlert, FileText, ImagePlus, Images, LoaderCircle, Sparkles, Square, Undo2, X } from 'lucide-react'
+import { ArrowUp, Check, CircleAlert, ClipboardCheck, FileText, ImagePlus, Images, LoaderCircle, Sparkles, Square, Undo2, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { documentExtensions, maxDocuments, missingApiKey, type ExtractedDocument, type AIDone, type AIEvent, type AIRequest } from '../../shared/ai'
+import { documentExtensions, maxDocuments, missingApiKey, type AttachedDocument, type ExtractedDocument, type AIDone, type AIEvent, type AIRequest } from '../../shared/ai'
 import type { AgentDone, AgentEvent, AgentInput, AgentPlan, AgentStep, AgentUsage } from '../../shared/agent'
+import type { AssetMatchResponse, InspectionReport, LayoutIssue } from '../../shared/inspection'
 import { requestPlan } from './agent'
 import { AgentPlanCard } from './AgentPlanCard'
 import type { Asset, Project } from '../../shared/types'
@@ -15,6 +16,7 @@ interface Turn {
   titles: string[]
   snapshotId?: string
   restored?: boolean
+  inspection?: { report: InspectionReport; documents: AttachedDocument[] }
   agent?: { input: AgentInput; plan?: AgentPlan; running?: boolean; steps: AgentStep[]; usage?: AgentUsage }
 }
 
@@ -30,15 +32,17 @@ interface Props {
   onRun: (request: AIRequest, signal: AbortSignal, onEvent: (event: AIEvent) => void) => Promise<AIDone | undefined>
   onExecute: (input: AgentInput & { plan: AgentPlan }, signal: AbortSignal, onEvent: (event: AgentEvent) => void) => Promise<AgentDone | undefined>
   onRestore: (snapshotId: string) => Promise<boolean>
+  onAutoMatch: () => Promise<AssetMatchResponse>
   onUpload: (files: File[]) => Promise<Asset[]>
   onCaption: (asset: Asset, caption: string) => void
 }
 
-export function Conversation({ context, composer, project, disabled, pendingChanges, hasApiKey, onGlobal, onSettings, onRun, onExecute, onRestore, onUpload, onCaption }: Props) {
+export function Conversation({ context, composer, project, disabled, pendingChanges, hasApiKey, onGlobal, onSettings, onRun, onExecute, onRestore, onAutoMatch, onUpload, onCaption }: Props) {
   const [agentMode, setAgentMode] = useState(false)
   const [draft, setDraft] = useState('')
   const [append, setAppend] = useState(false)
   const [turns, setTurns] = useState<Turn[]>([])
+  const [utilityRunning, setUtilityRunning] = useState(false)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(false)
   const [galleryOpen, setGalleryOpen] = useState(false)
@@ -103,38 +107,42 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     setAttachedIds(previous => previous.includes(id) ? previous.filter(item => item !== id) : [...previous, id])
   }
 
-  async function submit() {
-    const text = draft.trim() || (documents.length
+  async function submit(repair?: { prompt: string; blockId?: string; attachedDocuments: AttachedDocument[] }) {
+    const text = repair?.prompt ?? (draft.trim() || (documents.length
       ? context ? '根据附加文档精修当前区块。' : '根据附加文档生成排版。'
-      : '')
+      : ''))
     if (!project || !text || locked || pendingChanges || uploadActive.current || active.current) return
     if (hasApiKey === false) {
       setNotice(true)
       return
     }
+    const isAgent = agentMode || !!repair
     const controller = new AbortController()
     active.current = controller
     const index = turns.length
-    const attachedAssetIds = attachments.map(asset => asset.id)
-    const attachedDocuments = documents.map(document => ({ name: document.originalName, text: document.text }))
+    const attachedAssetIds = repair ? [] : attachments.map(asset => asset.id)
+    const attachedDocuments = repair?.attachedDocuments ?? documents.map(document => ({ name: document.originalName, text: document.text }))
     const request: AIRequest = context
       ? { kind: 'refine', blockId: context.id, prompt: text, attachedAssetIds, attachedDocuments }
       : { kind: 'generate', prompt: text, mode: append ? 'append' : 'replace', attachedAssetIds, attachedDocuments }
-    const input = { prompt: text, blockId: context?.id, attachedAssetIds, attachedDocuments }
+    const input = { prompt: text, blockId: repair ? repair.blockId : context?.id, attachedAssetIds, attachedDocuments }
     setTurns(previous => [...previous, {
-      text, context: context?.label, status: agentMode ? '正在规划排版…' : '正在连接模型…', titles: [],
-      agent: agentMode ? { input, steps: [] } : undefined,
+      text: repair ? '根据自检报告生成修复方案' : text, context: repair ? undefined : context?.label,
+      status: isAgent ? '正在规划排版…' : '正在连接模型…', titles: [],
+      agent: isAgent ? { input, steps: [] } : undefined,
     }])
-    setDraft('')
-    setAttachedIds([])
-    setDocuments([])
-    setUploadError('')
-    setGalleryOpen(false)
+    if (!repair) {
+      setDraft('')
+      setAttachedIds([])
+      setDocuments([])
+      setUploadError('')
+      setGalleryOpen(false)
+    }
     setBusy(true)
     setNotice(false)
 
     try {
-      if (agentMode) {
+      if (isAgent) {
         const { plan } = await requestPlan(projectPath(project.id), input, controller.signal)
         update(index, turn => ({ ...turn, status: '', agent: { input, plan, steps: [] } }))
         return
@@ -161,13 +169,15 @@ export function Conversation({ context, composer, project, disabled, pendingChan
         setDocuments(documents)
       }
     } catch (error) {
-      const message = controller.signal.aborted ? (agentMode ? '已取消规划' : '已取消生成') :
+      const message = controller.signal.aborted ? (isAgent ? '已取消规划' : '已取消生成') :
         error instanceof Error ? error.message : 'AI 请求失败'
       if (message === missingApiKey) setNotice(true)
       update(index, turn => ({ ...turn, status: message, titles: [] }))
-      setDraft(draft)
-      setAttachedIds(attachedAssetIds)
-      setDocuments(documents)
+      if (!repair) {
+        setDraft(draft)
+        setAttachedIds(attachedAssetIds)
+        setDocuments(documents)
+      }
     } finally {
       active.current = null
       setBusy(false)
@@ -207,6 +217,50 @@ export function Conversation({ context, composer, project, disabled, pendingChan
     }
   }
 
+  async function runUtility(action: 'inspect' | 'match') {
+    if (!project || locked || pendingChanges || uploadActive.current || active.current) return
+    const controller = new AbortController()
+    active.current = controller
+    const index = turns.length
+    const title = action === 'inspect' ? '自检当前页' : '自动配图'
+    const source = documents.map(document => ({ name: document.originalName, text: document.text }))
+    setBusy(true)
+    setUtilityRunning(true)
+    setTurns(previous => [...previous, { text: title, status: `正在${title}…`, titles: [] }])
+    try {
+      if (action === 'inspect') {
+        const report = await api<InspectionReport>(`${projectPath(project.id)}/inspect`, 'POST', { attachedDocuments: source }, controller.signal)
+        update(index, turn => ({ ...turn, status: '', inspection: { report, documents: source } }))
+      } else {
+        const { result, snapshotId } = await onAutoMatch()
+        const captionHint = result.uncaptionedCount ? `有 ${result.uncaptionedCount} 张素材未填写说明，补充说明可提高匹配准确度。` : ''
+        update(index, turn => ({ ...turn, snapshotId,
+          status: `已填充 ${result.filledCount} 处图片占位，剩余 ${result.remainingSlots} 处。${captionHint}`,
+        }))
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) update(index, turn => ({ ...turn, status: error instanceof Error ? error.message : '操作失败' }))
+    } finally {
+      active.current = null
+      setUtilityRunning(false)
+      setBusy(false)
+    }
+  }
+
+  function repairInspection(inspection: NonNullable<Turn['inspection']>) {
+    const { layout, content } = inspection.report
+    const affected = [...new Set(layout.issues.map(issue => issue.blockId))]
+    const prompt = [
+      '根据以下自检结果制定修复方案，仅修改与所列问题相关的现有区块。保留其它内容和全局主题。',
+      ...layout.issues.map(issue => `- ${issue.blockTitle}（blockId ${issue.blockId}）[${issue.kind}] ${issue.message}`),
+      ...(content?.missingNumbers.length ? [`- 补齐来源中的数字事实：${content.missingNumbers.join('、')}`] : []),
+      ...(content?.omittedSections.map(({ source, excerpt }) => `- 核对疑似遗漏的段落「${excerpt}」（${source}）`) ?? []),
+    ].join('\n').slice(0, 20_000)
+    setAgentMode(true)
+    void submit({ prompt, blockId: affected.length === 1 && !content?.issueCount ? affected[0] : undefined,
+      attachedDocuments: inspection.documents })
+  }
+
   const executing = turns.some(turn => turn.agent?.running)
 
   return (
@@ -217,6 +271,12 @@ export function Conversation({ context, composer, project, disabled, pendingChan
           <button type="button" aria-pressed={agentMode} disabled={busy} onClick={() => setAgentMode(true)}>Agent</button>
         </div>
       </header>
+      {agentMode && <div className="agent-utilities" role="group" aria-label="页面工具">
+        <button type="button" className="tool-button" disabled={locked || pendingChanges || uploading}
+          onClick={() => void runUtility('inspect')}><ClipboardCheck size={16} />自检当前页</button>
+        <button type="button" className="tool-button" disabled={locked || pendingChanges || uploading}
+          onClick={() => void runUtility('match')}><Images size={16} />自动配图</button>
+      </div>}
       <div className="chat-feed" ref={feed}>
         {turns.length ? turns.map((turn, index) => (
           <div className="chat-turn" key={index}>
@@ -224,6 +284,8 @@ export function Conversation({ context, composer, project, disabled, pendingChan
             <div className="assistant-message">
               {turn.status && <p role="status">{(turn.agent?.running || (busy && !executing && index === turns.length - 1)) &&
                 <LoaderCircle size={16} className="spinner" />}{turn.status}</p>}
+              {turn.inspection && <InspectionCard report={turn.inspection.report} disabled={locked || pendingChanges || uploading}
+                onRepair={() => repairInspection(turn.inspection!)} />}
               {turn.agent?.plan && !turn.agent.running && <AgentPlanCard plan={turn.agent.plan}
                 disabled={locked || pendingChanges || uploading} onConfirm={plan => void execute(index, plan)}
                 onCancel={() => update(index, previous => ({
@@ -238,7 +300,7 @@ export function Conversation({ context, composer, project, disabled, pendingChan
                 <ol>{turn.agent.steps.map(step => <li key={step.id} data-status={step.status}>
                   {step.status === 'running' ? <LoaderCircle size={16} className="spinner" aria-label="运行中" />
                     : step.status === 'done' ? <Check size={16} aria-label="已完成" /> : <CircleAlert size={16} aria-label="出错" />}
-                  <div><span>第 {step.step}/{turn.agent?.usage?.maxSteps ?? 8} 步</span> {step.summary}
+                  <div><span>第 {step.step}/{turn.agent?.usage?.maxSteps ?? 10} 步</span> {step.summary}
                     {step.detail && <p>{step.detail}</p>}</div>
                 </li>)}</ol>
                 {turn.agent.running && <button type="button" className="button" onClick={() => active.current?.abort()}>
@@ -344,13 +406,48 @@ export function Conversation({ context, composer, project, disabled, pendingChan
               </section>}
             </div>
             {!context && !agentMode && <label className="append-toggle" title="保留当前区块，在页面末尾追加"><input type="checkbox" checked={append} disabled={locked} onChange={event => setAppend(event.target.checked)} />追加</label>}
-            {executing ? null : busy ? <button type="button" className="button send-button" onClick={() => active.current?.abort()}><Square size={14} />取消</button>
+            {executing || utilityRunning ? null : busy ? <button type="button" className="button send-button" onClick={() => active.current?.abort()}><Square size={14} />取消</button>
               : <button className="primary-button send-button" aria-label="发送指令" disabled={locked || pendingChanges || uploading || (!draft.trim() && !documents.length)}><ArrowUp size={18} /></button>}
           </div>
         </div>
       </form>
     </aside>
   )
+}
+
+function InspectionCard({ report: { layout, content }, disabled, onRepair }: {
+  report: InspectionReport
+  disabled: boolean
+  onRepair: () => void
+}) {
+  const groups = new Map<string, LayoutIssue[]>()
+  for (const issue of layout.issues) {
+    const group = groups.get(issue.blockId) ?? []
+    group.push(issue)
+    groups.set(issue.blockId, group)
+  }
+  const issueCount = layout.issueCount + (content?.issueCount ?? 0)
+  return <section className="inspection-card" aria-label="自检报告">
+    <h3>自检报告</h3>
+    <p role="status">{layout.blockCount} 个区块 · {layout.totalHeight} px · {issueCount ? `发现 ${issueCount} 项问题` : '未发现排版或内容问题'}</p>
+    {layout.issueCount > 0 && <div>
+      <h4>排版自检</h4>
+      {[...groups].map(([id, issues]) => <div key={id}>
+        <strong>{issues[0].blockTitle}</strong>
+        <ul>{issues.map((issue, index) => <li key={index}>{issue.severity === 'error' ? '错误 · ' : '提示 · '}{issue.message}</li>)}</ul>
+      </div>)}
+    </div>}
+    <div>
+      <h4>内容核对</h4>
+      <p>{content?.summary ?? '添加来源文档后可核对内容。'}</p>
+      {!!content?.missingNumbers.length && <p>缺少数字事实 · {content.missingNumbers.join('、')}</p>}
+      {!!content?.omittedSections.length && <ul>{content.omittedSections.map(({ source, excerpt }, index) =>
+        <li key={index}>{source} · 「{excerpt}」</li>)}</ul>}
+    </div>
+    {issueCount > 0 && <button type="button" className="button" disabled={disabled} onClick={onRepair}>
+      <Sparkles size={15} />让 Agent 自动修复
+    </button>}
+  </section>
 }
 
 function Caption({ asset, disabled, onCaption }: { asset: Asset; disabled: boolean; onCaption: Props['onCaption'] }) {

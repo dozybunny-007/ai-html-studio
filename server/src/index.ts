@@ -9,6 +9,9 @@ import { mapProjectAssets, mapProjectThemeAssets, projectAssetPath, studioDocume
 import { stylePresets } from '../../shared/presets.js'
 import { maxDocumentChars, maxDocuments, type AttachedDocument } from '../../shared/ai.js'
 import { extractDocument } from './documents.js'
+import { autoMatchAssets } from './agent/auto-match.js'
+import { inspectContent } from './agent/inspect-content.js'
+import { inspectLayout } from './agent/inspect-layout.js'
 import { executeAgent, normalizePlan, planAgent } from './agent/engine.js'
 import { generate, refine } from './ai.js'
 import { assetAccess, assetWorkspace } from './asset-access.js'
@@ -34,7 +37,7 @@ app.disable('x-powered-by')
 if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1)
 app.get('/api/health', (_req, res) => res.json({ ok: true, public: publicMode }))
 
-if (publicMode) {
+{
   const windowMs = 60_000
   const limit = 30
   const requestsByIp = new Map<string, number[]>()
@@ -46,12 +49,16 @@ if (publicMode) {
   }, windowMs).unref()
 
   app.all([
-    '/api/projects/:id/ai/*action',
-    '/api/projects/:id/agent/*action',
-    '/api/projects/:id/export/*format',
-    '/api/projects/:id/wechat/*action',
-    '/api/projects/:id/share',
-    '/api/projects/:id/documents/extract',
+    '/api/projects/:id/inspect',
+    '/api/projects/:id/assets/auto-match',
+    ...(publicMode ? [
+      '/api/projects/:id/ai/*action',
+      '/api/projects/:id/agent/*action',
+      '/api/projects/:id/export/*format',
+      '/api/projects/:id/wechat/*action',
+      '/api/projects/:id/share',
+      '/api/projects/:id/documents/extract',
+    ] : []),
   ], (req, res, next) => {
     const ip = req.ip ?? req.socket.remoteAddress ?? ''
     const now = performance.now()
@@ -406,6 +413,43 @@ function attachedDocuments(value: unknown): AttachedDocument[] {
   })
 }
 
+app.post('/api/projects/:id/inspect', async (req, res) => {
+  const draft = readProject(req.params.id)
+  const documents = attachedDocuments(object(req.body ?? {}).attachedDocuments)
+  const abort = new AbortController()
+  const close = () => abort.abort()
+  res.once('close', close)
+  try {
+    const ctx = { draft, attachedDocuments: documents, port: renderPort(), signal: abort.signal, response: res }
+    const layout = await inspectLayout(ctx)
+    if (!res.destroyed) res.json({ layout, content: documents.length ? inspectContent(ctx) : null })
+  } catch (error) {
+    if (!abort.signal.aborted) throw error
+  } finally {
+    res.off('close', close)
+  }
+})
+
+app.post('/api/projects/:id/assets/auto-match', async (req, res) => {
+  const previous = readProject(req.params.id)
+  const draft = structuredClone(previous)
+  const abort = new AbortController()
+  const close = () => abort.abort()
+  res.once('close', close)
+  try {
+    const result = await autoMatchAssets({ draft, port: renderPort(), signal: abort.signal, response: res })
+    if (res.destroyed) return
+    const current = readProject(req.params.id)
+    if (JSON.stringify(current) !== JSON.stringify(previous)) throw new HttpError(409, '配图期间项目已被修改，请重试')
+    const saved = result.filledCount ? saveProject(draft, previous, '自动配图', true) : { state: previous }
+    res.json({ ...saved, result })
+  } catch (error) {
+    if (!abort.signal.aborted) throw error
+  } finally {
+    res.off('close', close)
+  }
+})
+
 app.post('/api/projects/:id/ai/generate', (req, res) => {
   const body = object(req.body)
   const { prompt, presetId, mode = 'replace', attachedAssetIds } = body
@@ -435,10 +479,10 @@ app.post(['/api/projects/:id/agent/plan', '/api/projects/:id/agent/execute'], (r
     attachedAssetIds: attachedAssets(state, body.attachedAssetIds),
     attachedDocuments: attachedDocuments(body.attachedDocuments),
   }
-  if (req.path.endsWith('/plan')) return planAgent(res, state, input, 8)
-  const requested = body.maxSteps === undefined ? 8 : body.maxSteps
+  if (req.path.endsWith('/plan')) return planAgent(res, state, input, 10)
+  const requested = body.maxSteps === undefined ? 10 : body.maxSteps
   if (typeof requested !== 'number' || !Number.isSafeInteger(requested) || requested < 1) return bad('执行步数无效')
-  return executeAgent(res, state, input, normalizePlan(body.plan, state), Math.min(requested, publicMode ? 10 : 12))
+  return executeAgent(res, state, input, normalizePlan(body.plan, state), Math.min(requested, publicMode ? 12 : 14), renderPort())
 })
 function configResponse() {
   const { apiKey, ...config } = getConfig()

@@ -4,6 +4,7 @@ import { generationMode, type AIDone, type AIEvent, type AIRequest } from '../..
 import { stylePresets } from '../../shared/presets'
 import type { Project, ProjectState } from '../../shared/types'
 import type { AgentDone, AgentEvent, AgentInput, AgentPlan } from '../../shared/agent'
+import type { AssetMatchResponse } from '../../shared/inspection'
 import { streamAgent } from './agent'
 import { streamAI } from './ai'
 import { api, prepareImage, readAIConfig, type ServerConfig } from './api'
@@ -238,6 +239,18 @@ export function App() {
     }
   }
 
+  async function autoMatch() {
+    let result: AssetMatchResponse | undefined
+    let failure: unknown
+    const saved = await studio.mutate(async (_current, path) => {
+      result = await api<AssetMatchResponse>(`${path}/assets/auto-match`, 'POST')
+      return result.state
+    }, undefined, error => { failure = error })
+    if (failure) throw failure
+    if (!saved || !result) throw new Error('配图未完成')
+    return result
+  }
+
   const exportTools = <ExportTools exporter={exporter} projectId={project?.id}
     disabled={studio.loading || aiRunning || !!studio.mutating} />
   const canvasState = preview ?? (state && themePreview
@@ -303,7 +316,7 @@ export function App() {
         <Conversation key={`conversation-${project?.id ?? 'empty'}`} context={context} composer={composer} project={project}
           disabled={disabled} pendingChanges={!!studio.mutating} hasApiKey={hasApiKey}
           onGlobal={() => setContextId(null)} onSettings={() => setSettingsOpen(true)} onRun={runAI} onExecute={runAgent}
-          onUpload={upload} onCaption={(asset, caption) => {
+          onAutoMatch={autoMatch} onUpload={upload} onCaption={(asset, caption) => {
             void studio.mutate((_current, path) => api<ProjectState>(`${path}/assets/${asset.id}`, 'PATCH', { caption }))
           }}
           onRestore={async snapshotId => {

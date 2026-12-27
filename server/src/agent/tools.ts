@@ -1,18 +1,30 @@
 import { randomUUID } from 'node:crypto'
+import type { Response } from 'express'
+import { maxDocumentChars } from '../../../shared/ai.js'
+import { autoMatchAssets } from './auto-match.js'
+import { inspectContent } from './inspect-content.js'
+import { inspectLayout } from './inspect-layout.js'
 import { projectAssetPath } from '../../../shared/render.js'
 import type { ProjectState } from '../../../shared/types.js'
 import { htmlExcerpt, sectionHtml } from '../html.js'
 import { HttpError } from '../store.js'
 
 type Params = Record<string, unknown>
-interface ToolContext { draft: ProjectState; blockId?: string }
+export interface ToolContext {
+  draft: ProjectState
+  blockId?: string
+  port: number
+  attachedDocuments?: Array<{ name: string; text: string }>
+  signal: AbortSignal
+  response: Response
+}
 interface AgentTool {
   name: string
   description: string
   parameters: Params
   mutates?: boolean
   completes?: boolean
-  execute: (args: Params, ctx: ToolContext) => Params
+  execute: (args: Params, ctx: ToolContext) => Params | Promise<Params>
 }
 
 const themeKeys = [
@@ -55,8 +67,14 @@ const schema = (properties: Params, required: string[] = []) => ({ type: 'object
 
 export const agentTools: readonly AgentTool[] = [
   {
-    name: 'get_project_state', description: '读取画布宽度、主题、区块大纲和图片素材', parameters: schema({}),
-    execute: (_args, { draft }) => projectOutline(draft),
+    name: 'get_project_state', description: '读取画布宽度、主题、区块大纲和图片素材，可按 blockId 读取完整区块 HTML',
+    parameters: schema({ blockId: string }),
+    execute({ blockId }, { draft }) {
+      if (blockId === undefined) return projectOutline(draft)
+      const id = requiredText(blockId, '区块编号', 120)
+      if (!Object.hasOwn(draft.blocks, id)) throw new HttpError(400, '找不到区块')
+      return { blockId: id, title: draft.project.blockTitles[id], html: draft.blocks[id] }
+    },
   },
   {
     name: 'set_theme', description: '合并更新全局主题变量',
@@ -124,6 +142,23 @@ export const agentTools: readonly AgentTool[] = [
       draft.project.sliceLines = sliceLines
       return { sliceLines }
     },
+  },
+  {
+    name: 'auto_match_assets', description: '按图片说明和比例为草稿中的占位框匹配项目素材',
+    parameters: schema({}), mutates: true,
+    execute: async (_args, ctx) => ({ ...await autoMatchAssets(ctx) }),
+  },
+  {
+    name: 'inspect_layout', description: '渲染草稿并检查溢出、图片、对比度、区块高度及空占位',
+    parameters: schema({}),
+    execute: async (_args, ctx) => ({ ...await inspectLayout(ctx) }),
+  },
+  {
+    name: 'inspect_content', description: '核对来源文档的数字事实和主要段落，可指定来源文本',
+    parameters: schema({ sourceText: string }),
+    execute: ({ sourceText }, ctx) => ({
+      ...inspectContent(ctx, sourceText === undefined ? undefined : requiredText(sourceText, '来源文本', maxDocumentChars)),
+    }),
   },
   {
     name: 'finish_task', description: '完成方案后提交简短的执行总结',

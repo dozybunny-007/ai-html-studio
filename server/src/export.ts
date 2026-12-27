@@ -149,7 +149,7 @@ async function nextFrames(page: Page) {
 
 export async function withRender<T>(
   res: Response, port: number, state: ProjectState, scale: number,
-  run: (page: Page, height: number, cdp: CDPSession) => Promise<T>,
+  run: (page: Page, height: number, cdp: CDPSession) => Promise<T>, signal?: AbortSignal,
 ) {
   const { id, canvasWidth } = state.project
   const origin = `http://127.0.0.1:${port}`
@@ -157,16 +157,17 @@ export async function withRender<T>(
   const renderPath = `${projectPath}/render`
   const abort = new AbortController()
   const onClose = () => abort.abort()
+  const renderSignal = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal
   let acquired = false
   res.once('close', onClose)
   try {
     if (res.destroyed) return
     if (shuttingDown) throw new HttpError(503, '导出服务正在关闭')
-    await acquireExport(abort.signal)
+    await acquireExport(renderSignal)
     acquired = true
-    abort.signal.throwIfAborted()
+    renderSignal.throwIfAborted()
     const browser = await sharedBrowser()
-    abort.signal.throwIfAborted()
+    renderSignal.throwIfAborted()
     const context = await browser.createBrowserContext()
     let closePage: (() => Promise<void> | undefined) | undefined
     try {
@@ -178,8 +179,8 @@ export async function withRender<T>(
         })
         return closingPage
       }
-      abort.signal.addEventListener('abort', closePage, { once: true })
-      abort.signal.throwIfAborted()
+      renderSignal.addEventListener('abort', closePage, { once: true })
+      renderSignal.throwIfAborted()
       await page.setRequestInterception(true)
       page.on('request', request => {
         const url = URL.canParse(request.url()) ? new URL(request.url()) : undefined
@@ -241,13 +242,13 @@ export async function withRender<T>(
       return await run(page, height, cdp)
     } finally {
       if (closePage) {
-        abort.signal.removeEventListener('abort', closePage)
+        renderSignal.removeEventListener('abort', closePage)
         await closePage()
       }
       await context.close().catch(error => { if (browser.connected) console.error(error) })
     }
   } catch (error) {
-    if (!abort.signal.aborted) throw error
+    if (!renderSignal.aborted) throw error
   } finally {
     res.off('close', onClose)
     if (acquired) releaseExport()
